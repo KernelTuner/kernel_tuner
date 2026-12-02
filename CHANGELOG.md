@@ -3,6 +3,7 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
+- Fix crash of the CuPy backend when CuPy returns a GPU UUID that is shorter than 16 bytes. The UUID is `None` in this case.
 
 ## [1.6.0] - 2026-11-13
 - Extended Julia functionality:
