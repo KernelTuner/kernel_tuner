@@ -78,7 +78,11 @@ class CupyFunctions(GPUBackend):
         env["device_properties"] = self.devprops
 
         props = cp.cuda.runtime.getDeviceProperties(device)
-        env["uuid"] = str(uuid.UUID(bytes=props["uuid"]))
+        # CuPy stops at the first zero byte of the UUID, so a valid UUID can be too short.
+        # Do not pad it: the result would be a wrong UUID.
+        env["uuid"] = None
+        if len(props["uuid"]) == 16:
+            env["uuid"] = str(uuid.UUID(bytes=props["uuid"]))
 
         self.env = env
         self.name = env["device_name"]
