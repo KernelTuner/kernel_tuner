@@ -3,6 +3,7 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
+- Julia backend: string values of tunable parameters that name a Julia type (e.g. "Float16") are passed to the kernel as that type, `Val(Float16)`; other strings as Symbols. KernelTuner.jl uses this to tune over Julia types.
 - Fixed `run_kernel` with Julia kernels when `grid_div_x/y/z` are passed as Julia vectors.
 - `block_size_names` can be passed as a tuple, and the list passed in is no longer modified.
 

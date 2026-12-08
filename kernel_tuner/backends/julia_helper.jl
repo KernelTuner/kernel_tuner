@@ -16,6 +16,52 @@ function to_gpuarray(a)
     return b === a ? deepcopy(a) : b
 end
 
+# Tunable parameters are passed to the kernel as `Val` arguments, which can hold numbers, Symbols and types, but not
+# strings. A string value (e.g. from `tune_params = {"T": ["Float16", "BFloat16"]}`) is therefore converted:
+# - if it names a Julia type, to that type, looked up in the module of the kernel (which has the kernel's `using`
+#   statements), then in Main, then among the loaded packages (for qualified names such as "BFloat16s.BFloat16");
+# - otherwise to a Symbol, e.g. "fast" to `:fast`, which the kernel can compare with `F === :fast`.
+# This is how KernelTuner.jl passes Julia types through Kernel Tuner. The results are cached per kernel module.
+const resolved_param_values = Dict{Tuple{Module,String},Any}()
+
+param_value(::Module, value) = value
+param_value(mod::Module, value::AbstractString) =
+    get!(() -> resolve_param_value(mod, String(value)), resolved_param_values, (mod, String(value)))
+
+function resolve_param_value(mod::Module, value::String)
+    expr = Meta.parse(value; raise=false)
+    for m in (mod, Main)
+        resolved = resolve_type_name(m, expr)
+        resolved isa Type && return resolved
+    end
+    return Symbol(value)
+end
+
+# The value that a type expression such as `Float16`, `BFloat16s.BFloat16` or `Complex{Float32}` refers to in `mod`,
+# or `nothing`. Only names, qualified names and type parameters are resolved: nothing is evaluated.
+function resolve_type_name(mod::Module, expr)
+    if expr isa Symbol
+        isdefined(mod, expr) && return getproperty(mod, expr)
+        for (id, m) in Base.loaded_modules   # a package that is loaded, but not imported into `mod`
+            id.name == String(expr) && return m
+        end
+        return nothing
+    elseif expr isa Expr && expr.head === :. && length(expr.args) == 2 && expr.args[2] isa QuoteNode
+        parent = resolve_type_name(mod, expr.args[1])
+        name = expr.args[2].value
+        return parent isa Module && isdefined(parent, name) ? getproperty(parent, name) : nothing
+    elseif expr isa Expr && expr.head === :curly
+        parts = map(e -> e isa Union{Symbol,Expr} ? resolve_type_name(mod, e) : e, expr.args)
+        any(isnothing, parts) && return nothing
+        return try
+            first(parts){parts[2:end]...}
+        catch
+            nothing
+        end
+    end
+    return expr isa Union{Number,Bool} ? expr : nothing   # literal type parameters, e.g. the 2 in Array{Float32,2}
+end
+
 function launch_kernel(kernel, args::Tuple, params::Tuple, ndrange::Tuple, workgroupsize::Tuple, shmem::Int, use_metal_buffer::Bool)
     launch_time = Inf
     launch_time_start = nothing
@@ -30,7 +76,7 @@ function launch_kernel(kernel, args::Tuple, params::Tuple, ndrange::Tuple, workg
                 # kernel errors are printed to stdout, capture them
                 redirect_stdout(tmpio) do
                     try
-                        val_params = Val.(params)  # convert parameters to Val types for kernel invocation
+                        val_params = Val.(param_value.(Ref(parentmodule(kernel)), params))  # convert parameters to Val types for kernel invocation
                         start_evt, end_evt = create_timing_events(kt_julia_backend)
                         # Record the timing events directly around the launch, so that host-side work before the
                         # launch is not measured as GPU time. The GC is disabled meanwhile, as a GC pause between
