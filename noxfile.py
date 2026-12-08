@@ -373,13 +373,19 @@ def tests(session: Session) -> None:
         env_vars["PYTHON_JULIAPKG_PROJECT"] = julia_project_path
         # install any additional dependencies used by the tests, as `check_package_and_install` won't work from Nox
         gpu_backends_string = ""
+        # the backend uses GPUDiscovery.jl to choose the platform
+        session.run(
+            "python", "-c",
+            f"{preamble}; juliapkg.add('{GPUDISCOVERY['name']}', '{GPUDISCOVERY['uuid']}', "
+            f"version='{GPUDISCOVERY['version']}'); juliapkg.resolve()",
+        )
+        if not julia_use_gpu and "GPUDISCOVERY_PLATFORM" not in session.env:
+            # use the CPU backend, also where GPUDiscovery.jl finds a GPU (e.g. the virtual GPU of a macOS runner),
+            # as its package is not installed here and installing it during a test takes too long
+            session.env["GPUDISCOVERY_PLATFORM"] = "cpu"
+            env_vars["GPUDISCOVERY_PLATFORM"] = "cpu"
         if julia_use_gpu:
             # detect the GPUs with GPUDiscovery.jl in the session environment, as the backend does
-            session.run(
-                "python", "-c",
-                f"{preamble}; juliapkg.add('{GPUDISCOVERY['name']}', '{GPUDISCOVERY['uuid']}', "
-                f"version='{GPUDISCOVERY['version']}'); juliapkg.resolve()",
-            )
             detected = session.run(
                 "python", "-c",
                 "from kernel_tuner.backends.julia import detect_julia_gpu_backends; "

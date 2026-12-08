@@ -3,7 +3,12 @@ import numpy as np
 import pytest
 
 from kernel_tuner import run_kernel, tune_kernel
-from kernel_tuner.backends.julia import JuliaFunctions, detect_julia_gpu_backends, julia_backend_name
+from kernel_tuner.backends.julia import (
+    JuliaFunctions,
+    chosen_julia_backend,
+    detect_julia_gpu_backends,
+    julia_backend_name,
+)
 from kernel_tuner.backends.julia_helper import backend_map
 from kernel_tuner.core import KernelInstance, KernelSource
 
@@ -136,8 +141,9 @@ def test_tune_kernel_observers(env):
     env[4] = list(env[4].items()) # convert from a dict to a list of tuples to preserve order
     size = env[2]
 
-    # create an observer based on the backend
-    backend = detect_julia_gpu_backends()[0]
+    # create an observer based on the backend that is used: the chosen one (e.g. with GPUDISCOVERY_PLATFORM),
+    # otherwise the detected one
+    backend = chosen_julia_backend() or detect_julia_gpu_backends()[0]
     if backend.lower() == "metal" and not _metal_reports_gpu_metrics():
         # e.g. the virtual GPU of the macOS runners of GitHub Actions: Metal works, but there is nothing to measure
         observers = []
