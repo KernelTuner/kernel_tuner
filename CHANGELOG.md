@@ -3,16 +3,16 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
-- Julia backend improvements: 
-  - String values of tunable parameters that name a Julia type (e.g. "Float16") are passed to the kernel as that type, `Val(Float16)`; other strings as Symbols. This is used to tune over Julia types.
-  - Arrays with element types that NumPy has no dtype for, such as BFloat16, can be used as output and verified against an answer; they are converted in Julia (to the dtype of the answer, or float32). Julia arrays are also converted to NumPy in Julia when they are checked against an answer, instead of element by element.
-  - The GPUs are detected with GPUDiscovery.jl (installed if needed), which loads no GPU package. This detects e.g. AMD GPUs without `rocm-smi` on the path. Besides `compiler_options`, the backend can be chosen with the environment variable `GPUDISCOVERY_PLATFORM` or `GPUDiscovery.set_platform!`, and GPUDiscovery.jl's platform names and aliases (e.g. "nvidia", "amd", "hip", "intel", "apple") are accepted. The Python detection functions `julia_backend_available_*` were removed; `detect_julia_gpu_backends` moved to `kernel_tuner.backends.julia`.
-  - The backends are named as the GPUDiscovery.jl platforms: "cuda", "rocm", "oneapi", "metal" and "cpu" (the old names "CUDA", "AMD", "INTEL", "METAL" and "CPU" still work in `compiler_options`). The fields of `backend_map` follow GPUDiscovery.jl as well (`package`, `ka_backend`, `arraytype`), and `supported_float_types` was replaced by the backend method `float_types()`, which looks the device up in GPUDiscovery.jl's table (`known_types`).
-  - When Julia runs Kernel Tuner (e.g. through KernelTuner.jl), a missing backend package is installed in the active Julia environment with `GPUDiscovery.install`, instead of failing because juliapkg is not available.
-  - Kernels are launched with an `ndrange` of the work items that the problem needs (the problem size times the block size divided by the grid divisor), in the same workgroups as before. As in KernelAbstractions, the work items beyond it are skipped, so kernels need no bounds check, and kernels without one no longer write outside their arrays (which on the CPU backend corrupted Julia's memory). Kernels defined with `@kernel unsafe_indices=true` still run all work items.
-  - Fixed the Julia CUDA backend timing to use CUDA events due to the switch to CUDACore.
-- Fixed `run_kernel` with Julia kernels when `grid_div_x/y/z` are passed as Julia vectors.
-- `block_size_names` can be passed as a tuple, and the list passed in is no longer modified.
+- Improved the Julia backend:
+  - String tunable values matching Julia types (such as `"Float16"`) are passed as `Val` types; other strings are passed as Symbols.
+  - Outputs with element types unsupported by NumPy (such as BFloat16) can be verified against answers. Conversion now happens in Julia, including for Julia arrays.
+  - GPU detection now uses GPUDiscovery.jl, which is installed if needed and does not load GPU packages. It detects AMD GPUs without `rocm-smi` and accepts platform names and aliases through `compiler_options`, `GPUDISCOVERY_PLATFORM`, or `GPUDiscovery.set_platform!`. `detect_julia_gpu_backends` moved to `kernel_tuner.backends.julia`; the `julia_backend_available_*` functions were removed.
+  - Backend names now match GPUDiscovery.jl: `cuda`, `rocm`, `oneapi`, `metal`, and `cpu`. Legacy names remain supported in `compiler_options`. `backend_map` fields now follow GPUDiscovery.jl, and `float_types()` replaces `supported_float_types`.
+  - Missing backend packages are installed in Julia’s active environment with `GPUDiscovery.install`.
+  - To match KernelAbstractions behaviour, kernels now launch only the required work items, skipping excess items. Bounds checks are unnecessary, kernels without them no longer risk out-of-bounds writes, and `@kernel unsafe_indices=true` still runs all work items.
+  - Fixed CUDA timing to use CUDA events after the switch to CUDACore.
+- Fixed `run_kernel` with Julia vector values for `grid_div_x/y/z`.
+- `block_size_names` now accepts tuples and no longer modifies the input list.
 
 ## [1.6.0] - 2026-11-13
 - Extended Julia functionality:
