@@ -286,3 +286,12 @@ def test_ndrange_skips_extra_work_items(backend, grid_div_x, expected):
     )
     # whole workgroups of 256 work items are launched (4 resp. 1), of which only the `expected` ones run
     assert int(result[0].sum()) == expected
+
+
+@skip_if_no_julia
+def test_has_preferences():
+    """The Julia preferences of a package are compared with the given values, in which case they need no update."""
+    dev = JuliaFunctions(0)
+    assert not dev.has_preferences("ROCm_Runtime", {"local": "a value that is never set"})
+    assert dev.has_preferences("ROCm_Runtime", {})
+    assert not dev.has_preferences("NotAPreferencePackage", {})

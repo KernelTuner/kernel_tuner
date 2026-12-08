@@ -62,10 +62,11 @@ from kernel_tuner.observers.julia import JuliaRuntimeObserver
 from kernel_tuner.util import SkippableFailure
 
 from .julia_helper import (
-    CUDA_TOOLKIT_JLLS,
     GPUDISCOVERY,
+    PREFERENCE_PACKAGES,
     backend_map,
     local_cuda_toolkit_preferences,
+    local_rocm_preferences,
 )
 
 
@@ -318,6 +319,9 @@ class JuliaFunctions(GPUBackend):
                 elif not self.package_installed(backend_pkg):
                     # CUDA.jl downloads a CUDA toolkit on installation, prefer a compatible local toolkit instead
                     preferences = local_cuda_toolkit_preferences()
+            elif backend_name == "rocm":
+                # AMDGPU.jl downloads ROCm, prefer a local ROCm instead; it reads the preference when it is loaded
+                preferences = local_rocm_preferences()
             allow_install = backend_name != "oneapi"  # avoid Intel false positives
             if julia_is_host():
                 installed = self.install_platform_package(backend_name, packages, allow_install)
@@ -741,21 +745,25 @@ end
         """
         packages = [packages] if isinstance(packages, str) else list(packages)
         missing = [package for package in packages if not self.package_available(package)]
-        if not missing:
+        preferences = {package: prefs for package, prefs in (preferences or {}).items() if not self.has_preferences(
+            package, prefs
+        )}
+        if not missing and not preferences:
             return True
         add_command = "using Pkg; Pkg.add([" + ", ".join(f'\"{package}\"' for package in missing) + "])"
         if not allow_install:
             warn(f"{', '.join(missing)} not found in your Julia environment. Run `{add_command}` to install it.")
             return False
         try:
-            warn(f"{', '.join(missing)} not found, attempting to install it directly.")
+            if missing:
+                warn(f"{', '.join(missing)} not found, attempting to install it directly.")
             import juliapkg
 
             for package in missing:
                 juliapkg.add(package)
-            for package, package_preferences in (preferences or {}).items():
+            for package, package_preferences in preferences.items():
                 # the preferences must be in place before installation, as CUDA.jl selects the toolkit at that point
-                juliapkg.add(package, CUDA_TOOLKIT_JLLS.get(package), preferences=package_preferences)
+                juliapkg.add(package, PREFERENCE_PACKAGES.get(package), preferences=package_preferences)
             juliapkg.resolve()
             for package in missing:
                 jl.seval(f"import {package}")
@@ -764,6 +772,14 @@ end
             raise ImportError(
                 f"{', '.join(missing)} not found in your Julia environment. Run `{add_command}` to install it."
             ) from e
+
+    def has_preferences(self, package, preferences):
+        """Whether the Julia preferences of ``package`` (in ``PREFERENCE_PACKAGES``) already have these values."""
+        uuid = PREFERENCE_PACKAGES.get(package)
+        if uuid is None:
+            return False
+        current = jl.seval(f'Dict(k => string(v) for (k, v) in Base.get_preferences(Base.UUID("{uuid}")))')
+        return all(str(current.get(key, "")).lower() == str(value).lower() for key, value in preferences.items())
 
     def setup_streams(self, backend_name: str):
         """Set up stream and event attributes for observers."""

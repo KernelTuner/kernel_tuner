@@ -96,6 +96,13 @@ CUDA_TOOLKIT_JLLS = {
 LOCAL_CUDA_TOOLKIT_ENV = "KERNEL_TUNER_JULIA_LOCAL_CUDA_TOOLKIT"
 MIN_LOCAL_CUDA_TOOLKIT_VERSION = (12, 0)
 
+# the package that provides ROCm to AMDGPU.jl (by default downloaded), it holds the preference for using a local ROCm
+ROCM_RUNTIME = {"ROCm_Runtime": "3129f4d2-de71-4ff3-9833-76037e3ea355"}
+# environment variable to control the use of a local ROCm by AMDGPU.jl
+LOCAL_ROCM_ENV = "KERNEL_TUNER_JULIA_LOCAL_ROCM"
+# UUIDs of the packages that the preferences of the Julia backend are set for
+PREFERENCE_PACKAGES = {**CUDA_TOOLKIT_JLLS, **ROCM_RUNTIME}
+
 
 def _cuda_version_from_output(command, pattern):
     """Run a command and parse a (major, minor) CUDA version from its output, None if this fails."""
@@ -183,3 +190,31 @@ def local_cuda_toolkit_preferences():
             f"Set {LOCAL_CUDA_TOOLKIT_ENV}=no before the first use of the Julia backend to download it instead."
         )
     return {name: {"local": "true"} for name in CUDA_TOOLKIT_JLLS}
+
+
+def find_local_rocm():
+    """Find a local ROCm installation with HIP, where AMDGPU.jl (ROCm_Runtime_Discovery) looks too; None if not found."""
+    roots = [os.environ.get(var) for var in ("ROCM_PATH", "ROCM_HOME", "HIP_PATH")] + ["/opt/rocm"]
+    for root in filter(None, roots):
+        if glob(os.path.join(root, "lib", "libamdhip64.so*")):
+            return root
+    return None
+
+
+def local_rocm_preferences():
+    """Return the juliapkg preferences that make AMDGPU.jl use a local ROCm instead of downloading one.
+
+    AMDGPU.jl downloads ROCm by default, which fails to load when a process also has the local ROCm loaded (e.g. by the
+    HIP backend or a ROCm module in ``LD_LIBRARY_PATH``), and may not match the local driver. Controlled by the
+    environment variable ``KERNEL_TUNER_JULIA_LOCAL_ROCM``: "auto" (default) uses the local ROCm if one is found, "yes"
+    always uses it, "no" lets AMDGPU.jl download ROCm. Returns None if ROCm should be downloaded.
+    """
+    setting = os.environ.get(LOCAL_ROCM_ENV, "auto").strip().lower()
+    if setting in ("no", "false", "0", "off"):
+        return None
+    if setting not in ("yes", "true", "1", "on"):
+        if setting != "auto":
+            warn(f"Unknown value '{setting}' for {LOCAL_ROCM_ENV}, expected 'auto', 'yes' or 'no'. Using 'auto'.")
+        if find_local_rocm() is None:
+            return None
+    return {name: {"local": "true"} for name in ROCM_RUNTIME}

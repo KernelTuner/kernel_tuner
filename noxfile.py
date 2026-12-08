@@ -20,8 +20,10 @@ sys.path.append(str(REPO_ROOT))
 from julia_helper import (  # noqa: E402, F401
     CUDA_TOOLKIT_JLLS,
     GPUDISCOVERY,
+    ROCM_RUNTIME,
     backend_map,
     local_cuda_toolkit_preferences,
+    local_rocm_preferences,
 )
 
 # set the test parameters
@@ -405,6 +407,10 @@ def tests(session: Session) -> None:
                     # use a compatible local CUDA toolkit instead of letting CUDA.jl download one, if available
                     for jll, preferences in (local_cuda_toolkit_preferences() or {}).items():
                         gpu_backends_string += f'juliapkg.add("{jll}", "{CUDA_TOOLKIT_JLLS[jll]}", preferences={preferences!r}); '
+                if backend == "rocm":
+                    # use the local ROCm instead of letting AMDGPU.jl download one, if available
+                    for pkg, prefs in (local_rocm_preferences() or {}).items():
+                        gpu_backends_string += f'juliapkg.add("{pkg}", "{ROCM_RUNTIME[pkg]}", preferences={prefs!r}); '
 
         session.run(
             "python", "-c", 
