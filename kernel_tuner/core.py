@@ -592,7 +592,8 @@ class DeviceInterface(object):
             answer = [None if a is None else np.array(a) for a in util.possible_julia_vector_to_list(answer)]
         for i, arg in enumerate(instance.arguments):
             if util.is_julia_array(arg) and isinstance(answer[i], np.ndarray):
-                instance.arguments[i] = np.array(arg, dtype=answer[i].dtype)
+                from kernel_tuner.backends.julia import to_numpy  # converts in Julia, also e.g. BFloat16 arrays
+                instance.arguments[i] = to_numpy(arg, answer[i].dtype)
 
         # if not using custom verify function, check if the length is the same
         if answer:
@@ -873,8 +874,14 @@ class DeviceInterface(object):
             cp = _get_cupy()
             cupy_ndarray = (cp.ndarray,) if cp is not None else ()
             if isinstance(arg, (np.ndarray,) + cupy_ndarray) or util.is_julia_array(arg):
-                # np.zeros_like on a wrapped Julia array is very slow (element-wise), while np.asarray is a zero-copy view
-                result_host.append(np.zeros_like(np.asarray(arg) if util.is_julia_array(arg) else arg))
+                if util.is_julia_array(arg):
+                    # np.zeros_like on a wrapped Julia array is very slow (element-wise), and NumPy has no dtype
+                    # for some Julia element types (e.g. BFloat16, which is then copied back as float32)
+                    from kernel_tuner.backends.julia import zeros_like
+
+                    result_host.append(zeros_like(arg))
+                else:
+                    result_host.append(np.zeros_like(arg))
                 self.dev.memcpy_dtoh(result_host[-1], gpu_args[i])
             elif isinstance(arg, torch.Tensor) and isinstance(answer[i], torch.Tensor):
                 if not answer[i].is_cuda:

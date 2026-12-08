@@ -66,6 +66,21 @@ jl = None
 JuliaError = None
 
 
+def to_numpy(array, dtype=None):
+    """Return a NumPy copy of a Julia array (on the host or a device), of ``dtype`` if given.
+
+    NumPy has no dtype for some Julia element types, such as BFloat16, and would convert those element by element into
+    Python objects. Such arrays are converted in Julia instead, to ``dtype`` or by default to float32.
+    """
+    dtype = None if dtype is None else np.dtype(dtype).name
+    return np.asarray(jl.KernelTunerHelper.host_array(array, dtype))
+
+
+def zeros_like(array):
+    """Return NumPy zeros with the shape of a Julia array and its NumPy dtype (float32 if NumPy has none, see ``to_numpy``)."""
+    return np.zeros(tuple(int(n) for n in jl.size(array)), dtype=str(jl.KernelTunerHelper.numpy_dtype(array)), order="F")
+
+
 @dataclass(frozen=True)
 class JuliaKernel:
     """Immutable Julia kernel representation, particularly useful for caching and parallel tuning."""
@@ -532,8 +547,9 @@ end
             if not isinstance(src, np.ndarray):
                 # NumPy cannot view device memory, so on a (wrapped) GPU array `np.copyto` falls back to a very slow
                 # generic conversion (seconds for a few million elements). Copy to a host `Array` in Julia instead,
-                # which NumPy can then read through the buffer protocol without further copies.
-                src = np.asarray(jl.Array(src))
+                # of the type of `dest` (e.g. BFloat16, which NumPy has no dtype for, to float32), which NumPy can
+                # then read through the buffer protocol without further copies.
+                src = to_numpy(src, dest.dtype)
             np.copyto(dest, src)
         except JuliaError as e:
             raise RuntimeError(f"Julia memcpy_dtoh failed: {e}")

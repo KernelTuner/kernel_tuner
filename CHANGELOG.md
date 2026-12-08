@@ -4,6 +4,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 - Julia backend: string values of tunable parameters that name a Julia type (e.g. "Float16") are passed to the kernel as that type, `Val(Float16)`; other strings as Symbols. KernelTuner.jl uses this to tune over Julia types.
+- Julia backend: arrays with element types that NumPy has no dtype for, such as BFloat16, can be used as output and verified against an answer; they are converted in Julia (to the dtype of the answer, or float32). Julia arrays are also converted to NumPy in Julia when they are checked against an answer, instead of element by element.
 - Fixed `run_kernel` with Julia kernels when `grid_div_x/y/z` are passed as Julia vectors.
 - `block_size_names` can be passed as a tuple, and the list passed in is no longer modified.
 

@@ -7,6 +7,28 @@ export to_gpuarray, launch_kernel, synchronize_gpu, metal_kernel_finished, metal
 create_timing_events(backend) = (nothing, nothing)
 record_timing_event(::Nothing) = nothing
 
+# NumPy dtype names of the Julia element types that NumPy can hold. NumPy has no dtype for some others, such as
+# BFloat16, and turns those into arrays of Python objects, converting element by element. `host_array` converts such
+# arrays in Julia instead, which is fast.
+const numpy_dtypes = Dict{DataType,String}(
+    Float16 => "float16", Float32 => "float32", Float64 => "float64",
+    Int8 => "int8", Int16 => "int16", Int32 => "int32", Int64 => "int64",
+    UInt8 => "uint8", UInt16 => "uint16", UInt32 => "uint32", UInt64 => "uint64",
+    Bool => "bool", ComplexF32 => "complex64", ComplexF64 => "complex128",
+)
+const numpy_eltypes = Dict{String,DataType}(name => T for (T, name) in numpy_dtypes)
+
+# The NumPy dtype name for the elements of `a`, or "float32" if NumPy has none (e.g. BFloat16).
+numpy_dtype(a) = get(numpy_dtypes, eltype(a), "float32")
+
+# A host `Array` copy of `a` (on the host or a device) with element type `dtype` (a NumPy dtype name), by default the
+# NumPy dtype of `a` (see `numpy_dtype`). NumPy can read the result directly, without converting element by element.
+function host_array(a, dtype=nothing)
+    T = get(numpy_eltypes, something(dtype, numpy_dtype(a)), Float32)
+    host = Array(a)
+    return eltype(host) === T ? host : convert(Array{T}, host)
+end
+
 function to_gpuarray(a)
     # ensure we have a separate copy to avoid unintended side effects; for arrays, the conversion to a GPU array
     # already copies, while a deepcopy of a view would needlessly copy its entire parent array
