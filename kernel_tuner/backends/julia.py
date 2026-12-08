@@ -10,6 +10,10 @@ Requirements:
   see `chosen_julia_backend`.
   When installing CUDACore, a compatible local CUDA toolkit is used if available instead of downloading one,
   see `KERNEL_TUNER_JULIA_LOCAL_CUDA_TOOLKIT` in julia_helper.py.
+  Likewise, AMDGPU.jl uses a local ROCm if available instead of the one it downloads (from version 2.12), see
+  `KERNEL_TUNER_JULIA_LOCAL_ROCM` in julia_helper.py. The downloaded ROCm fails to start ("no device found") when the
+  libraries of another ROCm are loaded too, usually through `LD_LIBRARY_PATH` set by a ROCm module: use the local ROCm,
+  or unset `LD_LIBRARY_PATH` before starting Python.
 
 Notes:
 - The kernel string should contain a valid Julia GPU kernel function definition.

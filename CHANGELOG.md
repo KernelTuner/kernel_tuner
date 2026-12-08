@@ -10,7 +10,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
   - Backend names now match GPUDiscovery.jl: `cuda`, `rocm`, `oneapi`, `metal`, and `cpu`. Legacy names remain supported in `compiler_options`. `backend_map` fields now follow GPUDiscovery.jl, and `float_types()` replaces `supported_float_types`.
   - Missing backend packages are installed in Julia’s active environment with `GPUDiscovery.install`.
   - To match KernelAbstractions behaviour, kernels now launch only the required work items, skipping excess items. Bounds checks are unnecessary, kernels without them no longer risk out-of-bounds writes, and `@kernel unsafe_indices=true` still runs all work items.
-  - AMDGPU.jl uses the local ROCm when one is found, as for CUDA.jl and a local CUDA toolkit, instead of the ROCm it downloads since version 2.12, which fails to load in a process that also loaded the local ROCm. Set `KERNEL_TUNER_JULIA_LOCAL_ROCM=no` to use the downloaded ROCm.
+  - AMDGPU.jl uses the local ROCm when one is found, as for CUDA.jl and a local CUDA toolkit, instead of the ROCm it downloads since version 2.12, which fails to load in a process that also loaded the local ROCm. Set `KERNEL_TUNER_JULIA_LOCAL_ROCM=no` to use the downloaded ROCm; unset `LD_LIBRARY_PATH` then if it points to a ROCm (e.g. set by a ROCm module), as the downloaded ROCm fails to start next to it.
   - Fixed CUDA timing to use CUDA events after the switch to CUDACore.
   - Fixed the Metal observer on virtual GPUs (such as on GitHub Actions macOS runners), where powermetrics reports no frequency or load: it now warns and omits fields without measurements.
 - Fixed `run_kernel` with Julia vector values for `grid_div_x/y/z`.
