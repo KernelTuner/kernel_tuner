@@ -26,6 +26,5 @@ def test_amdsmi_from_rocm(tmp_path, monkeypatch):
 
     monkeypatch.delitem(sys.modules, "amdsmi")
     monkeypatch.setattr(sys, "path", list(path))
-    monkeypatch.setenv("ROCM_PATH", str(tmp_path / "missing"))
     with pytest.raises(ImportError, match="comes with ROCm"):
-        amd._import_amdsmi()
+        amd._import_amdsmi(roots=[str(tmp_path / "missing")])

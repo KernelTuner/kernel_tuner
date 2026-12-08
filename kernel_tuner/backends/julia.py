@@ -754,9 +754,10 @@ end
         if not allow_install:
             warn(f"{', '.join(missing)} not found in your Julia environment. Run `{add_command}` to install it.")
             return False
+        if not missing:
+            return self.set_preferences(preferences)
         try:
-            if missing:
-                warn(f"{', '.join(missing)} not found, attempting to install it directly.")
+            warn(f"{', '.join(missing)} not found, attempting to install it directly.")
             import juliapkg
 
             for package in missing:
@@ -772,6 +773,41 @@ end
             raise ImportError(
                 f"{', '.join(missing)} not found in your Julia environment. Run `{add_command}` to install it."
             ) from e
+
+    def set_preferences(self, preferences):
+        """Set the Julia preferences of packages that are installed already, e.g. of AMDGPU.jl's ROCm_Runtime.
+
+        Only packages in the environment are configured: e.g. AMDGPU.jl before version 2.12 has no ROCm_Runtime, as it
+        uses the local ROCm anyway. As all packages are installed, Julia resolves offline, which also works on compute
+        nodes without internet. If this fails, the preferences are left unset with a warning.
+        """
+        import juliapkg
+
+        preferences = {
+            package: package_preferences
+            for package, package_preferences in preferences.items()
+            if jl.seval(
+                f'Base.locate_package(Base.PkgId(Base.UUID("{PREFERENCE_PACKAGES[package]}"), "{package}")) !== nothing'
+            )
+        }
+        if not preferences:
+            return True
+        offline = os.environ.get("JULIA_PKG_OFFLINE")
+        os.environ["JULIA_PKG_OFFLINE"] = "true"
+        try:
+            for package, package_preferences in preferences.items():
+                juliapkg.add(package, PREFERENCE_PACKAGES.get(package), preferences=package_preferences)
+            juliapkg.resolve()
+        except Exception as e:
+            for package in preferences:
+                juliapkg.rm(package)
+            warn(f"Could not set the Julia preferences {preferences}, continuing without them: {e}")
+        finally:
+            if offline is None:
+                del os.environ["JULIA_PKG_OFFLINE"]
+            else:
+                os.environ["JULIA_PKG_OFFLINE"] = offline
+        return True
 
     def has_preferences(self, package, preferences):
         """Whether the Julia preferences of ``package`` (in ``PREFERENCE_PACKAGES``) already have these values."""

@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import time
+import warnings
 
 import numpy as np
 
@@ -18,7 +19,7 @@ from kernel_tuner.observers import BenchmarkObserver, ContinuousObserver
 logger = logging.getLogger(__name__)
 
 
-def _import_amdsmi():
+def _import_amdsmi(roots=None):
     """Import amdsmi: the installed package, otherwise the copy that comes with ROCm.
 
     ROCm ships the Python package in ``share/amd_smi``. That copy matches the installed ROCm library and is imported
@@ -32,12 +33,16 @@ def _import_amdsmi():
         return amdsmi
     except ImportError:
         pass
-    roots = [os.environ.get(var) for var in ("ROCM_PATH", "ROCM_HOME", "HIP_PATH")] + ["/opt/rocm"]
+    if roots is None:
+        roots = [os.environ.get(var) for var in ("ROCM_PATH", "ROCM_HOME", "HIP_PATH")] + ["/opt/rocm"]
     for root in filter(None, roots):
         path = os.path.join(root, "share", "amd_smi")
         if os.path.isdir(os.path.join(path, "amdsmi")):
             sys.path.append(path)
-            import amdsmi
+            with warnings.catch_warnings():
+                # the ctypes structures of amdsmi trigger a DeprecationWarning on Python 3.14 and later
+                warnings.simplefilter("ignore", DeprecationWarning)
+                import amdsmi
 
             return amdsmi
     raise ImportError(
