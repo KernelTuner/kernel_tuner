@@ -70,6 +70,26 @@ def test_get_grid_dimensions1():
     assert grid[2] == 1
 
 
+def test_get_ndrange():
+    """The ndrange is the number of work items the problem needs, in as many workgroups as the grid."""
+    params = {"block_size_x": 256, "block_size_y": 4, "wpt": 4}
+    names = ["block_size_x", "block_size_y", "block_size_z"]
+    # default grid divisors (the block sizes): the problem size
+    assert get_ndrange((1000, 30, 1), (None, None, None), params, names) == (1000, 30, 1)
+    # each work item handles `wpt` elements along x
+    assert get_ndrange((1000, 30, 1), (["block_size_x", "wpt"], None, None), params, names) == (250, 30, 1)
+    # without a grid divisor, also if the block size is not a tunable parameter: the problem size
+    assert get_ndrange((3, 1, 1), (None, None, None), {}, names) == (3, 1, 1)
+    # a grid divisor of 1: the problem size is the number of workgroups, all their work items are needed
+    assert get_ndrange((3, 1, 1), ([], None, None), params, names) == (768, 1, 1)
+    # always the same number of workgroups as the grid
+    for size in range(1, 1100, 7):
+        for grid_div in ((None, None, None), (["block_size_x", "wpt"], None, None), ("block_size_x*3", None, None)):
+            ndrange = get_ndrange((size, 1, 1), grid_div, params, names)
+            grid = get_grid_dimensions((size, 1, 1), params, grid_div, names)
+            assert -(-ndrange[0] // params["block_size_x"]) == grid[0]
+
+
 def test_get_grid_dimensions2():
     problem_size = (1024, 1024, 1)
     params = {"block_x": 41, "block_y": 37}

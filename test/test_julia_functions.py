@@ -245,3 +245,27 @@ def test_tune_kernel_detects_wrong_answer(axpy_env, tmp_path, monkeypatch):
         tune_kernel(
             axpy_kernel_name, axpy_kernel_string, size, args, [("block_size_x", [64])], lang="julia", answer=answer
         )
+
+
+@skip_if_no_julia
+@pytest.mark.parametrize("backend", ["cpu", "default"])
+@pytest.mark.parametrize("grid_div_x, expected", [(None, 1000), (["block_size_x", "work_per_thread"], 250)])
+def test_ndrange_skips_extra_work_items(backend, grid_div_x, expected):
+    """As in KernelAbstractions, the work items beyond the problem are skipped, so a kernel needs no bounds check."""
+    kernel_string = r"""
+    using KernelAbstractions
+
+    @kernel function mark!(A, ::Val{block_size_x} = Val(256), ::Val{work_per_thread} = Val(1)) where {block_size_x, work_per_thread}
+        i = @index(Global)
+        @inbounds A[i] = 1  # no bounds check: the array is larger than the problem, to count the work items
+    end
+    """
+    a = np.zeros(1024, dtype=np.float32)
+    params = [("block_size_x", 256), ("work_per_thread", 4)]
+    compiler_options = ["cpu"] if backend == "cpu" else None
+    result = run_kernel(
+        "mark!", kernel_string, (1000,), [a], params, lang="julia", grid_div_x=grid_div_x,
+        compiler_options=compiler_options,
+    )
+    # whole workgroups of 256 work items are launched (4 resp. 1), of which only the `expected` ones run
+    assert int(result[0].sum()) == expected

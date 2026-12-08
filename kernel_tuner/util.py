@@ -706,6 +706,12 @@ def get_config_string(params, keys=None, units=None):
 
 def get_grid_dimensions(current_problem_size, params, grid_div, block_size_names):
     """Compute grid dims based on problem sizes and listed grid divisors."""
+    divisors = get_grid_divisors(params, grid_div, block_size_names)
+    return tuple(int(np.ceil(float(current_problem_size[i]) / float(d))) for i, d in enumerate(divisors))
+
+
+def get_grid_divisors(params, grid_div, block_size_names):
+    """Compute the grid divisor per dimension from the listed grid divisors (by default the block size)."""
 
     def get_dimension_divisor(divisor, default, params):
         divisor_num = 1
@@ -728,8 +734,33 @@ def get_grid_dimensions(current_problem_size, params, grid_div, block_size_names
 
         return divisor_num
 
-    divisors = [get_dimension_divisor(d, block_size_names[i], params) for i, d in enumerate(grid_div)]
-    return tuple(int(np.ceil(float(current_problem_size[i]) / float(d))) for i, d in enumerate(divisors))
+    return [get_dimension_divisor(d, block_size_names[i], params) for i, d in enumerate(grid_div)]
+
+
+def get_ndrange(problem_size, grid_div, params, block_size_names=None):
+    """Compute the number of work items per dimension that the problem needs, as KernelAbstractions' ``ndrange``.
+
+    Without a grid divisor this is the problem size, as when launching a KernelAbstractions kernel yourself. With a grid
+    divisor, it is the problem size times the block size divided by the grid divisor, rounded up, in as many
+    workgroups as the grid: e.g. the problem size divided by the work per thread for a divisor of the block size times
+    the work per thread. Kernel Tuner launches whole thread blocks (grid times block size work items), whereas
+    KernelAbstractions skips the work items beyond the ndrange.
+    """
+    threads = get_thread_block_dimensions(params, block_size_names)
+    current_problem_size = get_problem_size(problem_size, params)
+    divisors = get_grid_divisors(params, grid_div, block_size_names)
+    grid = get_grid_dimensions(current_problem_size, params, grid_div, block_size_names)
+    ndrange = []
+    for size, div, divisor, block, blocks in zip(current_problem_size, grid_div, divisors, threads, grid):
+        if div is None:
+            # the default divisor is the block size, or 1 if it is not a tunable parameter (Kernel Tuner then
+            # launches as many thread blocks as the problem size): either way, the work items are the problem size
+            ndrange.append(int(size))
+            continue
+        items = int(np.ceil(float(size) * float(block) / float(divisor)))
+        # same number of workgroups as the grid, also if rounding errors would make it differ
+        ndrange.append(min(max(items, (blocks - 1) * block + 1), blocks * block))
+    return tuple(ndrange)
 
 
 def get_instance_string(params):

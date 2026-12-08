@@ -45,7 +45,9 @@ _KernelInstance = namedtuple(
         "grid",
         "params",
         "arguments",
+        "ndrange",  # the number of work items for KernelAbstractions (Julia), None for other languages
     ],
+    defaults=[None],
 )
 
 
@@ -808,8 +810,16 @@ class DeviceInterface(object):
         # Preprocess GPU arguments. Require for handling `Tunable` arguments
         arguments = _preprocess_gpu_arguments(kernel_options.arguments, params)
 
+        # Julia kernels (KernelAbstractions) are launched with the number of work items the problem needs,
+        # instead of whole thread blocks, so that the work items beyond it are skipped as in KernelAbstractions
+        ndrange = None
+        if kernel_source.lang.upper() == "JULIA":
+            ndrange = util.get_ndrange(
+                kernel_options.problem_size, grid_div, params, kernel_options.block_size_names
+            )
+
         # collect everything we know about this instance and return it
-        return KernelInstance(name, kernel_source, kernel_string, temp_files, threads, grid, params, arguments)
+        return KernelInstance(name, kernel_source, kernel_string, temp_files, threads, grid, params, arguments, ndrange)
 
     def get_environment(self):
         """Return dictionary with information about the environment."""

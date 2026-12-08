@@ -190,6 +190,7 @@ class JuliaKernel:
     """Immutable Julia kernel representation, particularly useful for caching and parallel tuning."""
     function: object
     params: tuple
+    ndrange: tuple = None  # the number of work items, see `run_kernel`
 
 
 class JuliaFunctions(GPUBackend):
@@ -533,7 +534,9 @@ end
         try:
             jl.seval(module_code)
             function = jl.seval(f"KernelTunerUserKernel.{kernel_name}")
-            return JuliaKernel(function, tuple(kernel_instance.params.values()))    # important: the order of params must match the order in the kernel definition
+            return JuliaKernel(
+                function, tuple(kernel_instance.params.values()), getattr(kernel_instance, "ndrange", None)
+            )    # important: the order of params must match the order in the kernel definition
         except Exception as e:
             raise SkippableFailure(f"Failed to compile Julia kernel: {e} \n{module_code}")
 
@@ -556,16 +559,22 @@ end
             : len(tup) - next((int(i) for i, x in enumerate(reversed(tup)) if x != 1), len(tup))
         ]
 
-        # Kernel Tuner's grid is number of workgroups; KernelAbstractions' ndrange is number of global work items
+        # Kernel Tuner's grid is number of workgroups; KernelAbstractions' ndrange is number of global work items.
+        # As in KernelAbstractions, the ndrange is the number of work items the problem needs (see `util.get_ndrange`):
+        # the workgroups are the same as Kernel Tuner's grid, but KernelAbstractions skips the work items beyond the
+        # ndrange, so that kernels need no bounds check. Without it (e.g. a kernel compiled without a kernel instance),
+        # whole workgroups are launched.
         if len(grid) != len(threads):
             raise ValueError(f"grid and threads must have equal rank: {grid=}, {threads=}")
-        global_size = tuple(int(g) * int(t) for g, t in zip(grid, threads))
-        ndrange = remove_trailing_ones(global_size)
+        global_size = func.ndrange
+        if global_size is None:
+            global_size = tuple(int(g) * int(t) for g, t in zip(grid, threads))
+        global_size = tuple(int(n) for n in global_size)
 
-        # prepare launch parameters
-        ndrange = (1,) if len(ndrange) == 0 else ndrange
-        workgroupsize = remove_trailing_ones(threads)
-        workgroupsize = (1,) if len(workgroupsize) == 0 else workgroupsize
+        # prepare launch parameters, with the trailing dimensions of size 1 removed from both
+        rank = max(len(remove_trailing_ones(global_size)), len(remove_trailing_ones(tuple(threads))), 1)
+        ndrange = global_size[:rank]
+        workgroupsize = tuple(int(t) for t in threads)[:rank]
 
         # run the kernel
         try:
