@@ -100,6 +100,15 @@ def start_julia():
 GPUDISCOVERY_PKGID = f'Base.PkgId(Base.UUID("{GPUDISCOVERY["uuid"]}"), "{GPUDISCOVERY["name"]}")'
 
 
+def julia_is_host():
+    """Whether Julia runs Python (e.g. KernelTuner.jl, through PythonCall), instead of JuliaCall running Julia.
+
+    Julia packages are then installed in the active Julia environment with Pkg, as juliapkg (which manages the Julia
+    environment of JuliaCall) is not used. Call after ``start_julia``.
+    """
+    return not getattr(sys.modules.get("juliacall"), "CONFIG", {}).get("inited", False)
+
+
 def gpudiscovery():
     """Return GPUDiscovery.jl, which detects the GPUs, loaded in Julia (and installed with juliapkg if needed).
 
@@ -110,10 +119,13 @@ def gpudiscovery():
     pkgid = GPUDISCOVERY_PKGID
     if not jl.seval(f"haskey(Base.loaded_modules, {pkgid}) || Base.locate_package({pkgid}) !== nothing"):
         warn(f"{GPUDISCOVERY['name']} not found, attempting to install it directly.")
-        import juliapkg
+        if julia_is_host():
+            jl.seval(f'import Pkg; Pkg.add(name="{GPUDISCOVERY["name"]}", version="{GPUDISCOVERY["version"]}")')
+        else:
+            import juliapkg
 
-        juliapkg.add(GPUDISCOVERY["name"], GPUDISCOVERY["uuid"], version=GPUDISCOVERY["version"])
-        juliapkg.resolve()
+            juliapkg.add(GPUDISCOVERY["name"], GPUDISCOVERY["uuid"], version=GPUDISCOVERY["version"])
+            juliapkg.resolve()
     return jl.seval(f"Base.require({pkgid})")
 
 
@@ -286,7 +298,7 @@ class JuliaFunctions(GPUBackend):
             self.metal_gpu_time_ms = jl.KernelTunerHelper.metal_gpu_time_ms
 
     def initialize_backend(self, device, backend_name):
-        """Initialize for a choice of Julia backends by backend_name, one of 'cuda', 'rocm', 'oneapi', 'metal', 'cpu'."""
+        """Initialize the Julia backend ``backend_name``: 'cuda', 'rocm', 'oneapi', 'metal' or 'cpu'."""
         backend_name = backend_name.lower()
         if backend_name not in backend_map:
             raise ValueError(f"Unknown backend: {backend_name}")
@@ -305,9 +317,11 @@ class JuliaFunctions(GPUBackend):
                 elif not self.package_installed(backend_pkg):
                     # CUDA.jl downloads a CUDA toolkit on installation, prefer a compatible local toolkit instead
                     preferences = local_cuda_toolkit_preferences()
-            installed = self.check_package_and_install(
-                packages, allow_install=backend_name != "oneapi", preferences=preferences
-            )  # avoid Intel false positives
+            allow_install = backend_name != "oneapi"  # avoid Intel false positives
+            if julia_is_host():
+                installed = self.install_platform_package(backend_name, packages, allow_install)
+            else:
+                installed = self.check_package_and_install(packages, allow_install, preferences=preferences)
             if not installed:
                 if self.backend_requested:
                     raise ImportError(f"Julia backend {backend_name} requested, but {backend_pkg} is not installed.")
@@ -687,6 +701,26 @@ end
             return True
         except Exception:
             return False
+
+    def install_platform_package(self, backend_name, packages, allow_install=True):
+        """When Julia runs Python, install the package of a backend in the active Julia environment if it is missing.
+
+        Uses ``GPUDiscovery.install``, which adds the package of the platform with Pkg, as the user would; for CUDA this
+        is CUDA.jl, which contains CUDACore and NVML. Returns True if the packages are installed, False if they are
+        missing and installation is not allowed.
+        """
+        missing = [package for package in packages if not self.package_installed(package)]
+        if not missing:
+            return True
+        discovery = gpudiscovery()
+        platform = discovery.platform(backend_name)
+        package = f"{discovery.package_name(platform)}.jl"
+        if not allow_install:
+            warn(f"{package} not found in your Julia environment. Install it with `GPUDiscovery.install({platform})`.")
+            return False
+        warn(f"{', '.join(missing)} not found, installing {package} in the active Julia environment.")
+        discovery.install(platform)
+        return True
 
     def check_package_and_install(self, packages, allow_install=True, preferences=None):
         """Checks if the Julia package(s) are available, and installs the missing ones if not.
