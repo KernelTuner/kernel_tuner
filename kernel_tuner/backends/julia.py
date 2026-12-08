@@ -18,7 +18,10 @@ Requirements:
 Notes:
 - The kernel string should contain a valid Julia GPU kernel function definition.
 - The kernel name must match the Julia function to be launched.
-- Currently supports CuArray and scalar arguments; constant and texture memory are not implemented.
+- Array arguments (NumPy arrays, or Julia arrays on the host or a device) are copied to the array type of the backend
+  (CuArray, ROCArray, oneArray or MtlArray, or Array on the CPU); scalars and other values are passed as they are,
+  except that Python floats become Float32 (pass a np.float64 for a Float64).
+  Constant and texture memory are not implemented.
 """
 
 import os
