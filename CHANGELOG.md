@@ -11,6 +11,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
   - Missing backend packages are installed in Julia’s active environment with `GPUDiscovery.install`.
   - To match KernelAbstractions behaviour, kernels now launch only the required work items, skipping excess items. Bounds checks are unnecessary, kernels without them no longer risk out-of-bounds writes, and `@kernel unsafe_indices=true` still runs all work items.
   - Fixed CUDA timing to use CUDA events after the switch to CUDACore.
+  - Fixed the Metal observer on virtual GPUs (such as on GitHub Actions macOS runners), where powermetrics reports no frequency or load: it now warns and omits fields without measurements.
 - Fixed `run_kernel` with Julia vector values for `grid_div_x/y/z`.
 - `block_size_names` now accepts tuples and no longer modifies the input list.
 

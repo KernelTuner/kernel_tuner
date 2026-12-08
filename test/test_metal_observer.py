@@ -46,3 +46,43 @@ def test_continuous_observer_scales_energy_to_one_kernel():
     results = observer.get_results()
     assert results["power"] == pytest.approx(2.0)
     assert results["energy"] == pytest.approx(2.0 * 0.5e-3)
+
+
+def observer_without_device(observables):
+    """A MetalObserver for `observables` without a device, to which the tests give the samples."""
+    observer = MetalObserver.__new__(MetalObserver)  # skip the powermetrics permission check
+    observer.prefix = None
+    observer.observables = set(observables)
+    observer.min_load = 0.0
+    observer.results_per_iteration = {k: [] for k in observables}
+    return observer
+
+
+def test_results_without_gpu_metrics():
+    """A virtual GPU has no frequency and load in powermetrics: those fields are left out instead of failing."""
+    observer = observer_without_device(["energy", "power", "freq_hz", "load"])
+    device = MetalDevice.__new__(MetalDevice)
+    device.interval_ms = 50
+    without_gpu = device._parse_sample({"elapsed_ns": 50_000_000})  # a powermetrics sample without "gpu"
+    observer.device = types.SimpleNamespace(stop_sampling=lambda: [without_gpu, without_gpu])
+    observer.after_finish()
+    results = observer.get_results()
+    assert set(results) == {"energy", "power"}
+    assert results["energy"] == 0.0
+    assert observer.get_results() == {}  # the values are cleared
+
+
+def test_reports_gpu_metrics(monkeypatch):
+    """Whether powermetrics measures the GPU is read from a single sample."""
+    import plistlib
+    import subprocess
+
+    device = MetalDevice.__new__(MetalDevice)
+    device.cmd_powermetrics_options = []
+    device.has_noninteractive_permissions = True
+    for gpu, expected in [({"freq_hz": 1398.0, "idle_ratio": 0.9, "gpu_energy": 3}, True), ({}, False)]:
+        output = b"noise\n" + plistlib.dumps({"gpu": gpu}) + b"\x00"
+        monkeypatch.setattr(subprocess, "run", lambda *a, output=output, **k: types.SimpleNamespace(stdout=output))
+        assert device.reports_gpu_metrics() is expected
+    device.has_noninteractive_permissions = False
+    assert device.reports_gpu_metrics() is False

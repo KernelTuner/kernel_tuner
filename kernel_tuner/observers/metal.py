@@ -67,6 +67,26 @@ class MetalDevice:
                 return False
         return True
 
+    def reports_gpu_metrics(self) -> bool:
+        """Check whether powermetrics reports the GPU frequency and load on this machine.
+
+        It does not for a virtual GPU, such as the "Apple Paravirtual device" of macOS virtual machines (e.g. the macOS
+        runners of GitHub Actions), on which Metal works, but there is nothing to measure.
+        """
+        if not self.has_noninteractive_permissions:
+            return False
+        try:
+            cmd = ["sudo", "-n", "powermetrics", "-n", "1", *self.cmd_powermetrics_options]
+            output = subprocess.run(cmd, capture_output=True, check=True, timeout=30).stdout
+            start = output.find(b"<?xml")
+            start = output.find(b"<plist") if start < 0 else start
+            end = output.find(PLIST_END)
+            gpu_data = plistlib.loads(output[start : end + len(PLIST_END)]).get("gpu", {})
+        except Exception as e:
+            logger.warning(f"Could not read a powermetrics sample: {e}")
+            return False
+        return "freq_hz" in gpu_data and "idle_ratio" in gpu_data
+
     def start_sampling(self):
         """Start powermetrics and wait for its first sample, which marks the start of the measurement window.
 
@@ -281,6 +301,11 @@ class MetalObserver(BenchmarkObserver):
     def register_device(self, dev):
         """Initialize the Metal device for monitoring."""
         self.device = MetalDevice(interval_ms=self.interval_ms)
+        if self.device.has_noninteractive_permissions and not self.device.reports_gpu_metrics():
+            warn(
+                "powermetrics reports no GPU measurements for this device (e.g. a virtual GPU), "
+                "so the Metal observer cannot measure energy, power, frequency or load."
+            )
 
         if self.use_continuous_observer:
             self.continuous_observer = MetalContinuousObserver(self, continuous_duration=self.continuous_duration)
@@ -314,9 +339,11 @@ class MetalObserver(BenchmarkObserver):
         results = dict()
 
         for key in self.results_per_iteration.keys():
-            if self.results_per_iteration[key]:
+            # values that powermetrics did not report are NaN, a field without any value is left out
+            values = [v for v in self.results_per_iteration[key] if not np.isnan(v)]
+            self.results_per_iteration[key] = []
+            if values:
                 field_name = key.replace(f"{self.prefix}_", "") if self.prefix else key
-                results[key] = FIELD_TYPE_MAP[field_name](np.average(self.results_per_iteration[key]))
-                self.results_per_iteration[key] = []
+                results[key] = FIELD_TYPE_MAP[field_name](np.average(values))
 
         return results

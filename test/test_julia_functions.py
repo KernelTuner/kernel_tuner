@@ -120,6 +120,13 @@ def test_tune_kernel(env):
         assert "time" in r
         assert r["time"] > 0
 
+def _metal_reports_gpu_metrics():
+    """Whether powermetrics measures the GPU, which it does not for a virtual GPU."""
+    from kernel_tuner.observers.metal import MetalDevice
+
+    return MetalDevice().reports_gpu_metrics()
+
+
 @skip_if_no_julia
 @pytest.mark.parametrize("env", [100, 100000000], indirect=True)    # test with a larger problem size to ensure that we can measure meaningful power and energy usage
 def test_tune_kernel_observers(env):
@@ -131,7 +138,11 @@ def test_tune_kernel_observers(env):
 
     # create an observer based on the backend
     backend = detect_julia_gpu_backends()[0]
-    if backend.lower() == "metal":
+    if backend.lower() == "metal" and not _metal_reports_gpu_metrics():
+        # e.g. the virtual GPU of the macOS runners of GitHub Actions: Metal works, but there is nothing to measure
+        observers = []
+        expected_observables = []
+    elif backend.lower() == "metal":
         from kernel_tuner.observers.metal import MetalObserver, SUPPORTED_OBSERVABLES, FIELD_TYPE_MAP
         observers = [MetalObserver(observables=SUPPORTED_OBSERVABLES)]
         expected_observables = SUPPORTED_OBSERVABLES
