@@ -34,7 +34,7 @@ function to_gpuarray(a)
     # already copies, while a deepcopy of a view would needlessly copy its entire parent array
     # (on the CPU backend, `Array(a)` returns `a` itself for an `Array`, in which case it is copied explicitly)
     isa(a, AbstractArray) || return deepcopy(a)
-    b = GPUArrayType(a)
+    b = arraytype(a)
     return b === a ? deepcopy(a) : b
 end
 

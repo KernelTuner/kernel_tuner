@@ -1,179 +1,90 @@
-"""Helper functions for Julia backend detection and interaction.
+"""Helper data and functions for the Julia backend: the backends and their packages, and the CUDA toolkit to use.
 
-We might want to consider moving this to a utility module or Julia package as it can be useful.
+These do not need Julia, so that the noxfile can use them. The GPUs are detected with GPUDiscovery.jl, see julia.py.
 """
 
 import os
 import shutil
 import subprocess
-import sys
 from glob import glob
-from json import JSONDecodeError
-from json import loads as json_loads
 from re import search as regex_search
 from warnings import warn
 
-# Map name → Julia module and device-selection calls
+# The Julia backends by GPUDiscovery.jl platform name (`GPUDiscovery.platform_key`): their Julia package and module, and
+# the Julia expressions to select and query a device. As in GPUDiscovery.jl, `ka_backend` is the KernelAbstractions
+# backend and `arraytype` the array type. The backend-specific Julia functions are in `julia_helper_ext_<name>.jl`.
 backend_map = {
-    "CUDA": {
+    "cuda": {
         # CUDACore is the core of CUDA.jl (>= 6) without the CUDA libraries (cuBLAS, cuFFT, cuSOLVER etc.), which the
         # backend does not need. NVML is a separate, small package, used to query the device UUID.
         # An installed CUDA.jl is used instead, as it contains both, see julia_load_cuda.jl.
-        "pkg": "CUDACore",
-        "extra_pkgs": ["NVML"],
+        "package": "CUDACore",
+        "extra_packages": ["NVML"],
         "loader": "julia_load_cuda.jl",
         "module": "CUDACore",
-        "module_backend": "CUDABackend",
-        "helper_ext": "cuda",
+        "ka_backend": "CUDABackend",
         "device_select": lambda d: f"CUDACore.device!({d})",
         "name": "CUDACore.name(CUDACore.device())",
         "max_threads": "CUDACore.attribute(CUDACore.device(), CUDACore.DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)",
         "capability": "CUDACore.capability(CUDACore.device())",
         "uuid": lambda d: f"NVML.uuid(NVML.Device({d}))",
         "pci_bus_id": None,
-        "GPUArrayType": "CuArray",
-        "supported_float_types": ["Float16", "BFloat16", "Float32", "Float64"],
+        "arraytype": "CuArray",
     },
-    "AMD": {
-        "pkg": "AMDGPU",
+    "rocm": {
+        "package": "AMDGPU",
         "module": "AMDGPU",
-        "helper_ext": "amdgpu",
-        "module_backend": "ROCBackend",
+        "ka_backend": "ROCBackend",
         "device_select": lambda d: f"AMDGPU.device!(AMDGPU.devices()[{d}])",
         "name": "AMDGPU.HIP.name(AMDGPU.HIP.device())",
         "max_threads": "AMDGPU.HIP.attribute(AMDGPU.HIP.device(), AMDGPU.HIP.hipDeviceAttributeMaxThreadsPerBlock)",
         "capability": None,
         "uuid": None,
         "pci_bus_id": None,
-        "GPUArrayType": "ROCArray",
-        "supported_float_types": ["Float16", "BFloat16", "Float32", "Float64"],
+        "arraytype": "ROCArray",
     },
-    "INTEL": {
-        "pkg": "oneAPI",
+    "oneapi": {
+        "package": "oneAPI",
         "module": "oneAPI",
-        "helper_ext": "oneapi",
-        "module_backend": "oneAPIBackend",
+        "ka_backend": "oneAPIBackend",
         "device_select": lambda d: f"device!(devices(first(drivers()))[{d}])",
         "name": "oneAPI.name(oneAPI.device())",
         "max_threads": "oneAPI.compute_properties(oneAPI.device()).maxTotalGroupSize",
         "capability": None,
         "uuid": None,
         "pci_bus_id": None,
-        "GPUArrayType": "oneArray",
-        "supported_float_types": ["Float16", "BFloat16", "Float32", "Float64"],
+        "arraytype": "oneArray",
     },
-    "METAL": {
-        "pkg": "Metal",
+    "metal": {
+        "package": "Metal",
         "module": "Metal",
-        "helper_ext": "metal",
-        "module_backend": "MetalBackend",
+        "ka_backend": "MetalBackend",
         "device_select": lambda d: "Metal.device!(Metal.device())",  # only single device support in Metal.jl
         "name": "Metal.device().name",
         "max_threads": "Int(Metal.device().maxThreadsPerThreadgroup.width)",
         "capability": None,
         "uuid": None,
         "pci_bus_id": None,
-        "GPUArrayType": "MtlArray",
-        "supported_float_types": ["Float16", "BFloat16", "Float32"],
+        "arraytype": "MtlArray",
     },
-    "CPU": {
-        "pkg": None,
+    "cpu": {
+        "package": None,
         "module": "CPU",
-        "helper_ext": None,
-        "module_backend": "CPU",
+        "ka_backend": "CPU",
         "device_select": lambda d: "nothing",
         "name": "CPU",
         "max_threads": "1024",  # arbitrary as CPU doesn't have a max threads per block concept
         "capability": None,
         "uuid": None,
         "pci_bus_id": None,
-        "supported_float_types": ["Float16", "Float32", "Float64"],
-        "GPUArrayType": "Array",
+        "arraytype": "Array",
     },
 }
 
 
-def detect_julia_gpu_backends():
-    """Detect the Julia backends available."""
-    available_backends = []
-    if julia_backend_available_cuda():
-        available_backends.append("CUDA")
-    if julia_backend_available_amd():
-        available_backends.append("AMD")
-    if julia_backend_available_metal():
-        available_backends.append("METAL")
-    if len(available_backends) == 0:
-        # this can give false positives for other backends too, so skip if we've already detected another backend
-        if julia_backend_available_intel():
-            available_backends.append("INTEL")
-
-    available_backends.append("CPU")  # always add CPU backend last
-    return available_backends
-
-
-def julia_backend_available_cuda():
-    """Check if CUDA backend is available."""
-    try:
-        subprocess.check_output("nvidia-smi")
-        return True
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return False
-
-
-def julia_backend_available_amd():
-    """Check if AMD backend is available."""
-    try:
-        subprocess.check_output("rocm-smi")
-        return True
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return False
-
-
-def julia_backend_available_metal():
-    """Check if Metal backend is available."""
-    try:
-        output = subprocess.check_output("system_profiler -json SPDisplaysDataType".split())
-        json_output = json_loads(output)["SPDisplaysDataType"]
-    except (FileNotFoundError, subprocess.CalledProcessError, JSONDecodeError):
-        return False
-    for gpu in json_output:
-        if "spdisplays_mtlgpufamilysupport" in gpu:
-            supported = gpu["spdisplays_mtlgpufamilysupport"].lower()
-            if "metal" in supported:
-                version = regex_search(r".*metal([\d.]+)", supported).group(1)
-                if float(version) < 3:
-                    warn(f"Metal backend detected, but {supported} < 3. Metal.jl requires Metal version 3 or higher.")
-                else:
-                    return True
-    return False
-
-
-def julia_backend_available_intel():
-    """Check if Intel backend is available, i.e. an Intel GPU is present (oneAPI.jl only supports Linux)."""
-    INTEL_PCI_VENDOR_ID = "0x8086"
-    PCI_CLASS_DISPLAY = "0x03"
-
-    if not sys.platform.startswith("linux"):
-        return False
-    for tool in ("xpu-smi", "intel-smi"):
-        try:
-            subprocess.check_output(tool, stderr=subprocess.DEVNULL)
-            return True
-        except (FileNotFoundError, PermissionError, subprocess.CalledProcessError):
-            pass
-    # a /dev/dri device alone is not enough, as e.g. NVIDIA, AMD and virtual GPUs (as on CI runners) also have one,
-    # so check the PCI vendor and class of the DRM devices for an Intel display controller
-    for device in glob("/sys/class/drm/card*/device"):
-        try:
-            with open(os.path.join(device, "vendor")) as vendor_file:
-                vendor = vendor_file.read().strip().lower()
-            with open(os.path.join(device, "class")) as class_file:
-                device_class = class_file.read().strip().lower()
-        except OSError:
-            continue
-        if vendor == INTEL_PCI_VENDOR_ID and device_class.startswith(PCI_CLASS_DISPLAY):
-            return True
-    return False
+# GPUDiscovery.jl detects the GPU platforms (see `detect_julia_gpu_backends` in julia.py). It is loaded by its UUID, so
+# that it also loads when it is a dependency of a package in the active environment (KernelTuner.jl), not in it itself.
+GPUDISCOVERY = {"name": "GPUDiscovery", "uuid": "35fe4fa7-061b-484d-9f7a-b826fc0781f2", "version": "0.2"}
 
 
 # UUIDs of the JLLs that provide the CUDA toolkit to CUDA.jl, these hold the preferences for using a local toolkit

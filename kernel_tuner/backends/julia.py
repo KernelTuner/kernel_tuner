@@ -6,6 +6,8 @@ Requirements:
   pip install juliacall
   and in Julia: ] add CUDACore NVML / AMDGPU / oneAPI / Metal (will be automatically installed if not present)
   An installed CUDA.jl is used as is, as it contains CUDACore and NVML.
+  The GPUs are detected with GPUDiscovery.jl (installed if not present), which also lets the user choose the platform,
+  see `chosen_julia_backend`.
   When installing CUDACore, a compatible local CUDA toolkit is used if available instead of downloading one,
   see `KERNEL_TUNER_JULIA_LOCAL_CUDA_TOOLKIT` in julia_helper.py.
 
@@ -59,11 +61,101 @@ from kernel_tuner.backends.backend import GPUBackend
 from kernel_tuner.observers.julia import JuliaRuntimeObserver
 from kernel_tuner.util import SkippableFailure
 
-from .julia_helper import CUDA_TOOLKIT_JLLS, backend_map, detect_julia_gpu_backends, local_cuda_toolkit_preferences
+from .julia_helper import (
+    CUDA_TOOLKIT_JLLS,
+    GPUDISCOVERY,
+    backend_map,
+    local_cuda_toolkit_preferences,
+)
 
 
 jl = None
 JuliaError = None
+
+
+def start_julia():
+    """Start Julia through JuliaCall (if not yet started) and return its Main module."""
+    global jl, JuliaError
+    if jl is None:
+        # imported here, so that Julia is only started (and e.g. its CUDA driver loaded) when the backend is used
+        # (when Julia runs Python instead, e.g. from KernelTuner.jl, JuliaCall did not start Julia and Julia handles signals)
+        juliacall_config = getattr(sys.modules.get("juliacall"), "CONFIG", {})
+        if juliacall_config.get("inited") and juliacall_config.get("opt_handle_signals") != "yes":
+            warn(
+                "JuliaCall started Julia without signal handling, "
+                "which can crash Python with a bus error or segmentation fault during garbage collection. "
+                f"Set the environment variable {JULIACALL_HANDLE_SIGNALS}=yes before JuliaCall is first imported."
+            )
+        try:
+            from juliacall import JuliaError as julia_error
+            from juliacall import Main as julia_main
+        except ImportError as e:
+            raise ImportError("JuliaCall not installed. Please run `pip install juliacall`.") from e
+        jl, JuliaError = julia_main, julia_error
+    if getattr(sys.modules.get("juliacall"), "CONFIG", {}).get("opt_handle_signals") == "yes":
+        give_interrupts_to_python(jl)
+    return jl
+
+
+GPUDISCOVERY_PKGID = f'Base.PkgId(Base.UUID("{GPUDISCOVERY["uuid"]}"), "{GPUDISCOVERY["name"]}")'
+
+
+def gpudiscovery():
+    """Return GPUDiscovery.jl, which detects the GPUs, loaded in Julia (and installed with juliapkg if needed).
+
+    It is loaded by its UUID, so that it is also found when it is a dependency of a package in the active environment
+    instead of in the environment itself, as with KernelTuner.jl. Loading it loads no GPU package.
+    """
+    jl = start_julia()
+    pkgid = GPUDISCOVERY_PKGID
+    if not jl.seval(f"haskey(Base.loaded_modules, {pkgid}) || Base.locate_package({pkgid}) !== nothing"):
+        warn(f"{GPUDISCOVERY['name']} not found, attempting to install it directly.")
+        import juliapkg
+
+        juliapkg.add(GPUDISCOVERY["name"], GPUDISCOVERY["uuid"], version=GPUDISCOVERY["version"])
+        juliapkg.resolve()
+    return jl.seval(f"Base.require({pkgid})")
+
+
+def julia_backend(platform):
+    """Return the backend name of a GPUDiscovery.jl platform, its platform name (e.g. "cuda"), a key of ``backend_map``."""
+    return str(gpudiscovery().platform_key(platform))
+
+
+def detect_julia_gpu_backends():
+    """Detect the Julia backends available on this machine with GPUDiscovery.jl, without loading any GPU package.
+
+    Returns the backends of the GPUs that the operating system reports, followed by "cpu", which is always available.
+    The backends are named as the GPUDiscovery.jl platforms: "cuda", "rocm", "oneapi", "metal" and "cpu".
+    Intel GPUs are only reported if there is no other GPU, as they are usually integrated GPUs next to a discrete one.
+    """
+    return [julia_backend(platform) for platform in gpudiscovery().detect_all()] + ["cpu"]
+
+
+def chosen_julia_backend():
+    """Return the backend of the platform chosen with GPUDiscovery.jl, or None if none was chosen.
+
+    A platform is chosen with the environment variable ``GPUDISCOVERY_PLATFORM`` (e.g. "cuda", "amd", "intel", "metal"
+    or "cpu"), or saved in the Julia environment with ``GPUDiscovery.set_platform!``.
+    """
+    platform = gpudiscovery().chosen_platform()
+    return None if platform is None else julia_backend(platform)
+
+
+def julia_backend_name(name):
+    """Return the backend name for a name given by the user: a GPUDiscovery.jl platform name or alias.
+
+    The names are case insensitive. Besides the backend names ("cuda", "rocm", "oneapi", "metal" and "cpu"), the
+    GPUDiscovery.jl aliases include e.g. "nvidia", "amd", "hip", "intel" and "apple".
+    """
+    if name.lower() in backend_map:
+        return name.lower()
+    try:
+        return julia_backend(gpudiscovery().platform(name))
+    except JuliaError as e:
+        raise ValueError(
+            f"Unknown Julia backend '{name}', choose from {', '.join(backend_map)} or a GPUDiscovery.jl platform name."
+        ) from e
 
 
 def to_numpy(array, dtype=None):
@@ -96,27 +188,7 @@ class JuliaFunctions(GPUBackend):
 
     def __init__(self, device=0, iterations=7, compiler_options=None, observers=None):
         """Initialize Julia backend using JuliaCall."""
-        # lazy import to avoid mixing e.g. CUDA drivers
-        # (when Julia runs Python instead, e.g. from KernelTuner.jl, JuliaCall did not start Julia and Julia handles signals)
-        juliacall_config = getattr(sys.modules.get("juliacall"), "CONFIG", {})
-        if juliacall_config.get("inited") and juliacall_config.get("opt_handle_signals") != "yes":
-            warn(
-                "JuliaCall started Julia without signal handling, "
-                "which can crash Python with a bus error or segmentation fault during garbage collection. "
-                f"Set the environment variable {JULIACALL_HANDLE_SIGNALS}=yes before JuliaCall is first imported."
-            )
-        try:
-            from juliacall import JuliaError
-            from juliacall import Main as jl
-            global jl, JuliaError
-            jl = jl
-            JuliaError = JuliaError
-        except ImportError:
-            jl = None
-        if jl is None:
-            raise ImportError("JuliaCall not installed. Please run `pip install juliacall`.")
-        if getattr(sys.modules.get("juliacall"), "CONFIG", {}).get("opt_handle_signals") == "yes":
-            give_interrupts_to_python(jl)
+        start_julia()
 
         # process passed options and backends
         self.process_compiler_options(compiler_options)
@@ -167,7 +239,7 @@ class JuliaFunctions(GPUBackend):
                 self,
                 self.backend,
                 self.backend_mod,
-                self.backend_mod_name,
+                self.backend_name,
                 stream=self.stream,
                 start_event=self.start_evt,
                 end_event=self.end_evt,
@@ -177,14 +249,14 @@ class JuliaFunctions(GPUBackend):
             observer.register_device(self)
 
         # setup Julia module for kernel launch
-        if self.backend_mod_name == "CPU":
+        if self.backend_name == "cpu":
             jl.seval(
                 f"""
                 global dest_tmp, src_tmp  # for memcpy_htod
                 module KernelTunerHelper
                     using KernelAbstractions
                     const kt_julia_backend = CPU()
-                    const GPUArrayType = {self.GPUArrayType}
+                    const arraytype = {self.arraytype}
                     include("{str(Path(__file__).parent / "julia_helper.jl")}")
                 end
                 """
@@ -195,10 +267,10 @@ class JuliaFunctions(GPUBackend):
                 global dest_tmp, src_tmp  # for memcpy_htod
                 module KernelTunerHelper
                     using {self.backend_using}
-                    const kt_julia_backend = {self.backend_mod_instname}()
-                    const GPUArrayType = {self.GPUArrayType}
+                    const kt_julia_backend = {self.ka_backend}()
+                    const arraytype = {self.arraytype}
                     include("{str(Path(__file__).parent / "julia_helper.jl")}")
-                    include("{str(Path(__file__).parent / f"julia_helper_ext_{self.helper_ext}.jl")}")
+                    include("{str(Path(__file__).parent / f"julia_helper_ext_{self.backend_name}.jl")}")
                 end
                 """
             )
@@ -208,26 +280,25 @@ class JuliaFunctions(GPUBackend):
         self.to_gpuarray = jl.KernelTunerHelper.to_gpuarray
 
         # Metal specific functions
-        self.use_metal_buffer = self.backend_mod_name == "Metal"
+        self.use_metal_buffer = self.backend_name == "metal"
         if self.use_metal_buffer:
             self.metal_kernel_finished = jl.KernelTunerHelper.metal_kernel_finished
             self.metal_gpu_time_ms = jl.KernelTunerHelper.metal_gpu_time_ms
 
     def initialize_backend(self, device, backend_name):
-        """Initialize for a choice of Julia backends by backend_name, one of 'cuda', 'amd', 'intel', 'metal'."""
-        backend_name = backend_name.upper()
+        """Initialize for a choice of Julia backends by backend_name, one of 'cuda', 'rocm', 'oneapi', 'metal', 'cpu'."""
+        backend_name = backend_name.lower()
         if backend_name not in backend_map:
             raise ValueError(f"Unknown backend: {backend_name}")
         info = backend_map[backend_name]
         self.backend_name = backend_name
-        self.helper_ext = info["helper_ext"]
-        backend_pkg = info["pkg"]
+        backend_pkg = info["package"]
 
         if backend_pkg is not None:
             # Ensure the package is installed
-            packages = [backend_pkg] + info.get("extra_pkgs", [])
+            packages = [backend_pkg] + info.get("extra_packages", [])
             preferences = None
-            if backend_name == "CUDA":
+            if backend_name == "cuda":
                 if self.package_installed("CUDA"):
                     # CUDA.jl contains CUDACore and NVML, use it as is (see julia_load_cuda.jl)
                     packages = []
@@ -235,13 +306,13 @@ class JuliaFunctions(GPUBackend):
                     # CUDA.jl downloads a CUDA toolkit on installation, prefer a compatible local toolkit instead
                     preferences = local_cuda_toolkit_preferences()
             installed = self.check_package_and_install(
-                packages, allow_install=backend_name != "INTEL", preferences=preferences
+                packages, allow_install=backend_name != "oneapi", preferences=preferences
             )  # avoid Intel false positives
             if not installed:
                 if self.backend_requested:
                     raise ImportError(f"Julia backend {backend_name} requested, but {backend_pkg} is not installed.")
                 warn(f"Julia backend {backend_name} detected, but {backend_pkg} is not installed. Using the CPU backend.")
-                return self.initialize_backend(device, "CPU")
+                return self.initialize_backend(device, "cpu")
 
             # # Set debug level if needed
             # if backend_name == "cuda":
@@ -249,7 +320,7 @@ class JuliaFunctions(GPUBackend):
 
         # Bring module into Python
         self.backend_mod_name = info["module"]
-        self.backend_mod_instname = info["module_backend"]
+        self.ka_backend = info["ka_backend"]
         # jl.seval(f"using KernelAbstractions, {info['module']}")
         # KernelAbstractions is a dependency of the backend packages, but must be a direct dependency to be loaded
         self.check_package_and_install("KernelAbstractions")
@@ -265,14 +336,14 @@ class JuliaFunctions(GPUBackend):
                 jl.seval(f"using {info['module']}")
         backend_mod = getattr(jl.Main, self.backend_mod_name)
         self.backend_mod = backend_mod
-        jl.seval(f"tmp_arr = {info['GPUArrayType']}(Float32.(zeros(2)))")
+        jl.seval(f"tmp_arr = {info['arraytype']}(Float32.(zeros(2)))")
         self.backend = jl.seval("KernelAbstractions.get_backend(tmp_arr)")
-        self.GPUArrayType = info["GPUArrayType"]
+        self.arraytype = info["arraytype"]
         jl.seval("tmp_arr = nothing; GC.gc()")  # free temporary array
 
         # Select device
         try:
-            if int(device) == 0 and backend_name != "CUDA":
+            if int(device) == 0 and backend_name != "cuda":
                 # Julia uses 1-based indexing, but the CUDA backend uses 0-based so we skip that
                 device = 1
             jl.seval(info["device_select"](int(device)))
@@ -292,10 +363,11 @@ class JuliaFunctions(GPUBackend):
                 cc_tuple = jl.seval(info["capability"])
                 # CUDA returns structs with major/minor fields
                 self.cc = f"{cc_tuple.major}{cc_tuple.minor}"
+                self.capability = f"{cc_tuple.major}.{cc_tuple.minor}"
             except JuliaError:
-                self.cc = None
+                self.cc = self.capability = None
         else:
-            self.cc = None
+            self.cc = self.capability = None
 
         # Query max threads
         try:
@@ -318,7 +390,7 @@ class JuliaFunctions(GPUBackend):
                 self.pci_bus_id = None
         self.pci_domain_id = None
         self.pci_device_id = None
-        if backend_name == "AMD":
+        if backend_name == "rocm":
             self.query_amd_device_identity()
 
         # Get the device and context
@@ -326,18 +398,37 @@ class JuliaFunctions(GPUBackend):
             self.backend_device = self.backend_mod.device()
         except Exception:
             self.backend_device = None
-        if backend_name == "CUDA":
+        if backend_name == "cuda":
             self.contextqueue = self.backend_mod.context
-        # elif backend_name == "AMD":
+        # elif backend_name == "rocm":
         #     self.contextqueue = self.backend_mod.queue
-        # elif backend_name == "INTEL":
+        # elif backend_name == "oneapi":
         #     self.contextqueue = jl.seval(
         #         f"ZeCommandQueue(ZeContext(first(drivers())), devices(first(drivers()))[{int(device) + 1}]))"
         #     )
-        elif backend_name == "METAL":
+        elif backend_name == "metal":
             self.contextqueue = self.backend_mod.global_queue(self.backend_device)
 
         self.setup_streams(backend_name)
+
+    def float_types(self):
+        """Return the names of the floating-point types that kernels can use on this device, from low to high precision.
+
+        Looked up in the table of GPUDiscovery.jl (``GPUDiscovery.known_types``) for the platform, the version of its
+        Julia package and the device (its name and capability), without compiling or running anything. A type that
+        depends on the device is included if the table cannot tell for this device.
+        """
+        float_types = jl.seval(f"""
+            (backend_name, mod, index, name, capability) -> let D = Base.require({GPUDISCOVERY_PKGID})
+                device = D.DeviceInfo(; platform=D.platform(backend_name), index, name,
+                                      capability=capability === nothing ? nothing : VersionNumber(capability))
+                # the version of the package used, which for CUDA is CUDACore (versioned as CUDA.jl) instead of CUDA.jl
+                version = mod isa Module ? (; version=pkgversion(mod)) : (;)
+                String[string(nameof(T)) for T in D.float_types(D.known_types(device; version...))]
+            end
+            """)
+        index = int(self.last_selected_device) + (1 if self.backend_name == "cuda" else 0)  # 1-based
+        return [str(t) for t in float_types(self.backend_name, self.backend_mod, index, self.name, self.capability)]
 
     def query_amd_device_identity(self):
         """Query the UUID and PCI location of the selected AMDGPU device, used by e.g. the AMDSMIObserver to find the device.
@@ -412,7 +503,7 @@ class JuliaFunctions(GPUBackend):
             self.check_package_and_install(package, allow_install=False)
 
         # Wrap in a module to avoid name conflicts
-        if self.backend_mod_name == "CPU":
+        if self.backend_name == "cpu":
             module_code = f"""
 module KernelTunerUserKernel
     {kernel_code}
@@ -499,11 +590,11 @@ end
 
     def kernel_finished(self):
         """Returns True if the kernel has finished, False otherwise."""
-        if self.backend_name == "CUDA":
+        if self.backend_name == "cuda":
             if self._end_event is not None:
                 return bool(self.backend_mod.isdone(self._end_event))
             return True
-        elif self.backend_mod_name == "AMDGPU":
+        elif self.backend_name == "rocm":
             if self._end_event is not None:
                 # AMDGPU.HIP.hipEventQuery returns (hipError_t, bool)
                 result = self.backend_mod.HIP.hipEventQuery(self._end_event)
@@ -511,9 +602,9 @@ end
                     return bool(result[1])
                 return bool(result)
             return True
-        elif self.backend_mod_name == "Metal":
+        elif self.backend_name == "metal":
             return bool(self.metal_kernel_finished())
-        elif self.backend_mod_name in ("INTEL", "CPU"):
+        elif self.backend_name in ("oneapi", "cpu"):
             # No hardware events
             return True
         return True
@@ -640,22 +731,22 @@ end
             self.stream = None
 
         # Set up stream and event attributes for observers
-        if backend_name == "CUDA":
+        if backend_name == "cuda":
             self.stream = self.backend_mod.stream()
             self.start_evt = self.backend_mod.CuEvent
             self.end_evt = self.backend_mod.CuEvent
-        elif backend_name == "AMD":
+        elif backend_name == "rocm":
             self.stream = self.backend_mod.stream()
             self.start_evt = self.backend_mod.HIP.HIPEvent
             self.end_evt = self.backend_mod.HIP.HIPEvent
-        elif backend_name == "INTEL":
+        elif backend_name == "oneapi":
             # OneAPI: no events available
             self.start_evt = None
             self.end_evt = None
-        elif backend_name == "METAL":
+        elif backend_name == "metal":
             self.start_evt = self.start_event
             self.end_evt = self.stop_event
-        elif backend_name == "CPU":
+        elif backend_name == "cpu":
             # CPU, use host-side timing
             self.start_evt = None
             self.end_evt = None
@@ -677,24 +768,30 @@ end
                 compiler_options.remove(c)
 
     def verify_backends_with_options(self, compiler_options=None):
-        """Verify that the requested backend is available."""
-        self.backend_requested = False
+        """Choose the backend and verify that it is available.
+
+        The backend is the one requested in the compiler options (e.g. ``compiler_options=["cuda"]``), otherwise the one
+        chosen with GPUDiscovery.jl (see ``chosen_julia_backend``), otherwise the single GPU backend detected, otherwise
+        the CPU backend.
+        """
+        self.backend_requested = True
         if compiler_options is not None and len(compiler_options) == 1:
-            self.backend_requested = True
-            if compiler_options[0].upper() not in self.available_backends:
+            backend_name = julia_backend_name(compiler_options[0])
+            if backend_name not in self.available_backends:
                 raise ValueError(
                     f"Requested Julia backend '{compiler_options[0]}' not available. "
                     f"Available backends: {self.available_backends}"
                 )
-            backend_name = compiler_options[0].upper()
-        else:
-            if len(self.available_backends) != 1:
-                if "CPU" in self.available_backends and len(self.available_backends) == 2:
-                    self.available_backends.remove("CPU")
-                else:
-                    raise ValueError(
-                        f"Multiple or no Julia backends detected: {self.available_backends}. "
-                        "Please specify exactly one backend in compiler_options."
-                    )
-            backend_name = self.available_backends[0]
-        return backend_name
+            return backend_name
+        chosen = chosen_julia_backend()
+        if chosen is not None:
+            return chosen
+        self.backend_requested = False
+        gpu_backends = [backend for backend in self.available_backends if backend != "cpu"]
+        if len(gpu_backends) > 1:
+            raise ValueError(
+                f"Multiple Julia GPU backends detected: {gpu_backends}. Choose one with the compiler options, e.g. "
+                f"compiler_options=['{gpu_backends[0]}'], or with GPUDiscovery.jl: set the environment variable "
+                f"GPUDISCOVERY_PLATFORM (e.g. to '{gpu_backends[0]}') or run `GPUDiscovery.set_platform!`."
+            )
+        return gpu_backends[0] if gpu_backends else "cpu"

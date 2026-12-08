@@ -2,9 +2,9 @@ from warnings import warn
 import numpy as np
 import pytest
 
-from kernel_tuner.backends.julia_helper import detect_julia_gpu_backends
 from kernel_tuner import run_kernel, tune_kernel
-from kernel_tuner.backends.julia import JuliaFunctions
+from kernel_tuner.backends.julia import JuliaFunctions, detect_julia_gpu_backends, julia_backend_name
+from kernel_tuner.backends.julia_helper import backend_map
 from kernel_tuner.core import KernelInstance, KernelSource
 
 from .test_runners import env  # noqa: F401
@@ -38,6 +38,34 @@ axpy_kernel_string = r"""
         end
     end
     """
+
+
+@skip_if_no_julia
+def test_backend_names():
+    """The backends are detected and named as the GPUDiscovery.jl platforms, which also resolves the aliases."""
+    backends = detect_julia_gpu_backends()
+    assert backends[-1] == "cpu"
+    assert all(backend in backend_map for backend in backends)
+    aliases = {
+        "CUDA": "cuda", "nvidia": "cuda", "AMD": "rocm", "hip": "rocm", "Intel": "oneapi", "apple": "metal",
+        "CPU": "cpu",
+    }
+    for alias, backend in aliases.items():
+        assert julia_backend_name(alias) == backend
+    with pytest.raises(ValueError):
+        julia_backend_name("not-a-platform")
+
+
+@skip_if_no_julia
+def test_float_types():
+    """The floating-point types of the device come from GPUDiscovery.jl's table, from low to high precision."""
+    dev = JuliaFunctions(0)
+    float_types = dev.float_types()
+    assert "Float32" in float_types
+    order = ["Float16", "BFloat16", "Float32", "Float64"]
+    assert float_types == [t for t in order if t in float_types]
+    if dev.backend_name == "metal":
+        assert "Float64" not in float_types
 
 
 @skip_if_no_julia

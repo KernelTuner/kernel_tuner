@@ -370,7 +370,7 @@ class JuliaNVMLObserver(NVMLObserver):
         return self._last_power
 
     def register_device(self, dev):
-        cuda_device = getattr(dev, "backend_device", None) if getattr(dev, "backend_name", None) == "CUDA" else None
+        cuda_device = getattr(dev, "backend_device", None) if getattr(dev, "backend_name", None) == "cuda" else None
         env = getattr(dev, "env", dict())
         uuid = env.get("uuid")
         pci_bus = env.get("pci_bus_id")

@@ -19,8 +19,8 @@ REPO_ROOT = Path(__file__).parent.joinpath(Path("kernel_tuner/backends")).resolv
 sys.path.append(str(REPO_ROOT))
 from julia_helper import (  # noqa: E402, F401
     CUDA_TOOLKIT_JLLS,
+    GPUDISCOVERY,
     backend_map,
-    detect_julia_gpu_backends,
     local_cuda_toolkit_preferences,
 )
 
@@ -374,12 +374,28 @@ def tests(session: Session) -> None:
         # install any additional dependencies used by the tests, as `check_package_and_install` won't work from Nox
         gpu_backends_string = ""
         if julia_use_gpu:
-            for backend in detect_julia_gpu_backends():
-                if backend_map[backend]["pkg"] is None:
+            # detect the GPUs with GPUDiscovery.jl in the session environment, as the backend does
+            session.run(
+                "python", "-c",
+                f"{preamble}; juliapkg.add('{GPUDISCOVERY['name']}', '{GPUDISCOVERY['uuid']}', "
+                f"version='{GPUDISCOVERY['version']}'); juliapkg.resolve()",
+            )
+            detected = session.run(
+                "python", "-c",
+                "from kernel_tuner.backends.julia import detect_julia_gpu_backends; "
+                "print('JULIA_BACKENDS=' + ','.join(detect_julia_gpu_backends()))",
+                silent=True,
+            )
+            julia_backends = next(
+                line for line in detected.splitlines() if line.startswith("JULIA_BACKENDS=")
+            ).split("=", 1)[1].split(",")
+            session.log(f"Detected Julia backends: {julia_backends}")
+            for backend in julia_backends:
+                if backend_map[backend]["package"] is None:
                     continue
-                for pkg in [backend_map[backend]["pkg"]] + backend_map[backend].get("extra_pkgs", []):
+                for pkg in [backend_map[backend]["package"]] + backend_map[backend].get("extra_packages", []):
                     gpu_backends_string += f'juliapkg.add("{pkg}"); '
-                if backend == "CUDA":
+                if backend == "cuda":
                     # use a compatible local CUDA toolkit instead of letting CUDA.jl download one, if available
                     for jll, preferences in (local_cuda_toolkit_preferences() or {}).items():
                         gpu_backends_string += f'juliapkg.add("{jll}", "{CUDA_TOOLKIT_JLLS[jll]}", preferences={preferences!r}); '

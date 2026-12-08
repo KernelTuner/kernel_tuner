@@ -1,8 +1,9 @@
+import shutil
+
 import numpy as np
 import pytest
 
 from kernel_tuner import tune_kernel
-from kernel_tuner.backends.julia_helper import julia_backend_available_cuda
 from kernel_tuner.observers.julia_nvml import (
     JuliaNVML,
     JuliaNVMLObserver,
@@ -13,7 +14,8 @@ from kernel_tuner.observers.nvml import NVMLObserver
 
 from .context import skip_if_no_julia
 
-skip_if_no_julia_cuda = pytest.mark.skipif(not julia_backend_available_cuda(), reason="No NVIDIA GPU available")
+# checked without starting Julia, as this is evaluated when the tests are collected
+skip_if_no_julia_cuda = pytest.mark.skipif(shutil.which("nvidia-smi") is None, reason="No NVIDIA GPU available")
 
 
 class FakeLibrary:

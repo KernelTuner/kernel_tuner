@@ -52,7 +52,7 @@ class JuliaRuntimeObserver(BenchmarkObserver):
             # CUDA: use events stored in backend
             if self.kt_backend._start_event is not None and self.kt_backend._end_event is not None:
                 ms = float(self.backend_mod.elapsed(self.kt_backend._start_event, self.kt_backend._end_event) * 1000.0)
-        elif self.name == "amdgpu":
+        elif self.name == "rocm":
             # AMD: use events stored in backend
             if self.kt_backend._start_event is not None and self.kt_backend._end_event is not None:
                 ms = float(self.backend_mod.HIP.elapsed(self.kt_backend._start_event, self.kt_backend._end_event) * 1000.0)
@@ -61,14 +61,14 @@ class JuliaRuntimeObserver(BenchmarkObserver):
             gpu_ms = self.kt_backend.metal_gpu_time_ms()
             if gpu_ms is not None:
                 ms = float(gpu_ms)
-        elif self.name in ("intel", "cpu"):
+        elif self.name in ("oneapi", "cpu"):
             # uses host-side timing
             pass
 
         # If GPU timing failed or not available, fall back to host-side timing if available
         if ms is None and ms_hostside is not None:
             ms = ms_hostside
-            if self.name in ("cuda", "amdgpu", "metal"):
+            if self.name in ("cuda", "rocm", "metal"):
                 warn(f"Using host-side timing for Julia {self.name} backend; results may be less accurate.")
         if ms is None:
             if self.kt_backend._host_start_time is not None and self.kt_backend._host_stop_time is not None:
