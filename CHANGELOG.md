@@ -14,6 +14,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
   - Fixed the Metal observer on virtual GPUs (such as on GitHub Actions macOS runners), where powermetrics reports no frequency or load: it now warns and omits fields without measurements.
 - Fixed `run_kernel` with Julia vector values for `grid_div_x/y/z`.
 - `block_size_names` now accepts tuples and no longer modifies the input list.
+- The AMD observers import `amdsmi` from ROCm (`$ROCM_PATH/share/amd_smi`) when it is not installed, so it needs no installation and matches the installed ROCm, also in Python environments that are recreated, such as those of juliapkg and CondaPkg.jl.
 
 ## [1.6.0] - 2026-11-13
 - Extended Julia functionality:

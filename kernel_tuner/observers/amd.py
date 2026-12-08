@@ -1,7 +1,8 @@
 import logging
+import os
+import sys
 import time
 
-import amdsmi
 import numpy as np
 
 # Trapz was renamed to trapezoid in Numpy 2.0
@@ -15,6 +16,37 @@ from uuid import UUID
 from kernel_tuner.observers import BenchmarkObserver, ContinuousObserver
 
 logger = logging.getLogger(__name__)
+
+
+def _import_amdsmi():
+    """Import amdsmi: the installed package, otherwise the copy that comes with ROCm.
+
+    ROCm ships the Python package in ``share/amd_smi``. That copy matches the installed ROCm library and is imported
+    from there without installing it, so that it also works in Python environments that are recreated, such as those
+    of juliapkg and CondaPkg.jl. ROCm is found with the environment variables ``ROCM_PATH``, ``ROCM_HOME`` and
+    ``HIP_PATH`` (set by e.g. a ROCm module), or in ``/opt/rocm``.
+    """
+    try:
+        import amdsmi
+
+        return amdsmi
+    except ImportError:
+        pass
+    roots = [os.environ.get(var) for var in ("ROCM_PATH", "ROCM_HOME", "HIP_PATH")] + ["/opt/rocm"]
+    for root in filter(None, roots):
+        path = os.path.join(root, "share", "amd_smi")
+        if os.path.isdir(os.path.join(path, "amdsmi")):
+            sys.path.append(path)
+            import amdsmi
+
+            return amdsmi
+    raise ImportError(
+        "The AMD observers need the Python package amdsmi, which comes with ROCm. Load the ROCm module or set "
+        "ROCM_PATH to the ROCm directory, so that it is found in $ROCM_PATH/share/amd_smi, or install it from there."
+    )
+
+
+amdsmi = _import_amdsmi()
 
 
 def _find_device_by_uuid(devices, hip_uuid):
