@@ -158,7 +158,7 @@ class TuningProblem(ElementwiseProblem):
 
         pareto_front_list = []
         for res in pareto_results:
-            cost = util.get_result_cost(res, objectives, higher_is_better)
+            cost = util.get_result_cost(res, objectives, higher_is_better, self.cost_func.invalid_return_value)
             pareto_front_list.append(cost)
 
         return np.array(pareto_front_list, dtype=float)
