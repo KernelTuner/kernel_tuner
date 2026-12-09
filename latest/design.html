@@ -4,7 +4,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Design documentation &mdash; Kernel Tuner 1.6.0 documentation</title>
+  <title>Design documentation &mdash; Kernel Tuner 1.6.1 documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=19f00094" />
 
@@ -13,7 +13,7 @@
     <script src="_static/js/html5shiv.min.js"></script>
   <![endif]-->
   
-        <script src="_static/documentation_options.js?v=72d88caf"></script>
+        <script src="_static/documentation_options.js?v=d6a008b6"></script>
         <script src="_static/doctools.js?v=9a2dae69"></script>
         <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
         <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -36,7 +36,7 @@
             Kernel Tuner
           </a>
               <div class="version">
-                1.6.0
+                1.6.1
               </div>
 <div role="search">
   <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
@@ -149,6 +149,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.SkippableFailure"><code class="docutils literal notranslate"><span class="pre">SkippableFailure</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.StopCriterionReached"><code class="docutils literal notranslate"><span class="pre">StopCriterionReached</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.Timer"><code class="docutils literal notranslate"><span class="pre">Timer</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.append_default_block_size_names"><code class="docutils literal notranslate"><span class="pre">append_default_block_size_names()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.check_argument_list"><code class="docutils literal notranslate"><span class="pre">check_argument_list()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.check_argument_type"><code class="docutils literal notranslate"><span class="pre">check_argument_type()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.check_individual_arguments"><code class="docutils literal notranslate"><span class="pre">check_individual_arguments()</span></code></a></li>
@@ -171,9 +172,11 @@
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_best_config"><code class="docutils literal notranslate"><span class="pre">get_best_config()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_config_string"><code class="docutils literal notranslate"><span class="pre">get_config_string()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_grid_dimensions"><code class="docutils literal notranslate"><span class="pre">get_grid_dimensions()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_grid_divisors"><code class="docutils literal notranslate"><span class="pre">get_grid_divisors()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_instance_string"><code class="docutils literal notranslate"><span class="pre">get_instance_string()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_interval"><code class="docutils literal notranslate"><span class="pre">get_interval()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_kernel_string"><code class="docutils literal notranslate"><span class="pre">get_kernel_string()</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_ndrange"><code class="docutils literal notranslate"><span class="pre">get_ndrange()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_objective_defaults"><code class="docutils literal notranslate"><span class="pre">get_objective_defaults()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_problem_size"><code class="docutils literal notranslate"><span class="pre">get_problem_size()</span></code></a></li>
 <li class="toctree-l4"><a class="reference internal" href="#kernel_tuner.util.get_result_cost"><code class="docutils literal notranslate"><span class="pre">get_result_cost()</span></code></a></li>
@@ -1969,6 +1972,13 @@ implement default like this:</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="kernel_tuner.util.append_default_block_size_names">
+<span class="sig-prename descclassname"><span class="pre">kernel_tuner.util.</span></span><span class="sig-name descname"><span class="pre">append_default_block_size_names</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">block_size_names</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#kernel_tuner.util.append_default_block_size_names" title="Link to this definition">¶</a></dt>
+<dd><p>Returns the block size names as a new list, padded with the default names to at least three names.</p>
+<p>Any sequence is accepted (e.g. a tuple, or a Julia vector), and the one passed in is not modified.</p>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="kernel_tuner.util.check_argument_list">
 <span class="sig-prename descclassname"><span class="pre">kernel_tuner.util.</span></span><span class="sig-name descname"><span class="pre">check_argument_list</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">kernel_name</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">kernel_string</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">args</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">lang</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#kernel_tuner.util.check_argument_list" title="Link to this definition">¶</a></dt>
 <dd><p>Raise an exception if kernel arguments do not match host arguments.</p>
@@ -2113,6 +2123,12 @@ to benchmarking a single configurations have been disable.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="kernel_tuner.util.get_grid_divisors">
+<span class="sig-prename descclassname"><span class="pre">kernel_tuner.util.</span></span><span class="sig-name descname"><span class="pre">get_grid_divisors</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">params</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">grid_div</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">block_size_names</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#kernel_tuner.util.get_grid_divisors" title="Link to this definition">¶</a></dt>
+<dd><p>Compute the grid divisor per dimension from the listed grid divisors (by default the block size).</p>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="kernel_tuner.util.get_instance_string">
 <span class="sig-prename descclassname"><span class="pre">kernel_tuner.util.</span></span><span class="sig-name descname"><span class="pre">get_instance_string</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">params</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#kernel_tuner.util.get_instance_string" title="Link to this definition">¶</a></dt>
 <dd><p>Combine the parameters to a string mostly used for debug output use of dict is advised.</p>
@@ -2153,6 +2169,17 @@ kernel instance, only needed when kernel_source is a generator.</p></li>
 <dd class="field-odd"><p>string</p>
 </dd>
 </dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="kernel_tuner.util.get_ndrange">
+<span class="sig-prename descclassname"><span class="pre">kernel_tuner.util.</span></span><span class="sig-name descname"><span class="pre">get_ndrange</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">problem_size</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">grid_div</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">params</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">block_size_names</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#kernel_tuner.util.get_ndrange" title="Link to this definition">¶</a></dt>
+<dd><p>Compute the number of work items per dimension that the problem needs, as KernelAbstractions’ <code class="docutils literal notranslate"><span class="pre">ndrange</span></code>.</p>
+<p>Without a grid divisor this is the problem size, as when launching a KernelAbstractions kernel yourself. With a grid
+divisor, it is the problem size times the block size divided by the grid divisor, rounded up, in as many
+workgroups as the grid: e.g. the problem size divided by the work per thread for a divisor of the block size times
+the work per thread. Kernel Tuner launches whole thread blocks (grid times block size work items), whereas
+KernelAbstractions skips the work items beyond the ndrange.</p>
 </dd></dl>
 
 <dl class="py function">
