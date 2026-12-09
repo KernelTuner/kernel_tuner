@@ -80,6 +80,28 @@ from .julia_helper import (
 
 jl = None
 JuliaError = None
+# The Julia module with the helper functions of the backend in use (see `julia_helper.jl`), one per backend. These are
+# anonymous modules: they are not bound to a name in Julia's `Main`, so nothing is defined in the user's session.
+helper = None
+helper_modules = {}
+
+
+def new_julia_module(name, code):
+    """Evaluate ``code`` in a new anonymous Julia module called ``name`` and return the module.
+
+    The module is not bound in ``Main``: it lives as long as Python (or a Julia function defined in it) refers to it.
+    """
+    define = jl.seval("""
+        function (name, code)
+            m = Module(Symbol(name))
+            # as in a module defined with `module`, which a module created like this does not get in every Julia version
+            isdefined(m, :include) || Core.eval(m, :(include(path::AbstractString) = Base.include($m, path)))
+            isdefined(m, :eval) || Core.eval(m, :(eval(x) = Core.eval($m, x)))
+            Base.include_string(m, code, string(name))
+            return m
+        end
+        """)
+    return define(name, code)
 
 
 def start_julia():
@@ -186,12 +208,12 @@ def to_numpy(array, dtype=None):
     Python objects. Such arrays are converted in Julia instead, to ``dtype`` or by default to float32.
     """
     dtype = None if dtype is None else np.dtype(dtype).name
-    return np.asarray(jl.KernelTunerHelper.host_array(array, dtype))
+    return np.asarray(helper.host_array(array, dtype))
 
 
 def zeros_like(array):
     """Return NumPy zeros with the shape of a Julia array and its NumPy dtype (float32 if NumPy has none, see ``to_numpy``)."""
-    return np.zeros(tuple(int(n) for n in jl.size(array)), dtype=str(jl.KernelTunerHelper.numpy_dtype(array)), order="F")
+    return np.zeros(tuple(int(n) for n in jl.size(array)), dtype=str(helper.numpy_dtype(array)), order="F")
 
 
 @dataclass(frozen=True)
@@ -270,42 +292,32 @@ class JuliaFunctions(GPUBackend):
         for observer in self.observers:
             observer.register_device(self)
 
-        # setup Julia module for kernel launch
-        if self.backend_name == "cpu":
-            jl.seval(
-                f"""
-                global dest_tmp, src_tmp  # for memcpy_htod
-                module KernelTunerHelper
-                    using KernelAbstractions
-                    const kt_julia_backend = CPU()
-                    const arraytype = {self.arraytype}
-                    include("{str(Path(__file__).parent / "julia_helper.jl")}")
-                end
+        # setup the Julia module for kernel launch, once per backend
+        global helper
+        if self.backend_name not in helper_modules:
+            helper_dir = Path(__file__).parent
+            code = f"""
+                using KernelAbstractions
+                {self.backend_using}
+                const kt_julia_backend = {self.ka_backend}()
+                const arraytype = {self.arraytype}
+                include(raw"{helper_dir / "julia_helper.jl"}")
                 """
-            )
-        else:
-            jl.seval(
-                f"""
-                global dest_tmp, src_tmp  # for memcpy_htod
-                module KernelTunerHelper
-                    using {self.backend_using}
-                    const kt_julia_backend = {self.ka_backend}()
-                    const arraytype = {self.arraytype}
-                    include("{str(Path(__file__).parent / "julia_helper.jl")}")
-                    include("{str(Path(__file__).parent / f"julia_helper_ext_{self.backend_name}.jl")}")
-                end
-                """
-            )
+            if self.backend_name != "cpu":
+                code += f'include(raw"{helper_dir / f"julia_helper_ext_{self.backend_name}.jl"}")\n'
+            helper_modules[self.backend_name] = new_julia_module("KernelTunerHelper", code)
+        helper = helper_modules[self.backend_name]
 
-        self.launch_kernel = jl.KernelTunerHelper.launch_kernel
-        self.synchronize_gpu = jl.KernelTunerHelper.synchronize_gpu
-        self.to_gpuarray = jl.KernelTunerHelper.to_gpuarray
+        self.kernel_modules = {}  # the Julia module of each kernel source, see `compile`
+        self.launch_kernel = helper.launch_kernel
+        self.synchronize_gpu = helper.synchronize_gpu
+        self.to_gpuarray = helper.to_gpuarray
 
         # Metal specific functions
         self.use_metal_buffer = self.backend_name == "metal"
         if self.use_metal_buffer:
-            self.metal_kernel_finished = jl.KernelTunerHelper.metal_kernel_finished
-            self.metal_gpu_time_ms = jl.KernelTunerHelper.metal_gpu_time_ms
+            self.metal_kernel_finished = helper.metal_kernel_finished
+            self.metal_gpu_time_ms = helper.metal_gpu_time_ms
 
     def initialize_backend(self, device, backend_name):
         """Initialize the Julia backend ``backend_name``: 'cuda', 'rocm', 'oneapi', 'metal' or 'cpu'."""
@@ -352,21 +364,22 @@ class JuliaFunctions(GPUBackend):
         # KernelAbstractions is a dependency of the backend packages, but must be a direct dependency to be loaded
         self.check_package_and_install("KernelAbstractions")
         jl.seval("using KernelAbstractions")
-        self.backend_using = info["module"]
+        # the statement that loads the backend package in a module (the helper module and the modules of the kernels)
+        self.backend_using = ""
         if backend_pkg is not None:
             if info.get("loader") is not None:
-                # the loader binds the module in Main, so other modules defined in Main use it relatively
+                # the loader binds the module in Main, other modules use that binding
                 jl.include(str(Path(__file__).parent / info["loader"]))
                 jl.seval(f"using .{info['module']}")
-                self.backend_using = f"..{info['module']}"
+                self.backend_using = f"const {info['module']} = Main.{info['module']}; using .{info['module']}"
             else:
                 jl.seval(f"using {info['module']}")
+                self.backend_using = f"using {info['module']}"
         backend_mod = getattr(jl.Main, self.backend_mod_name)
         self.backend_mod = backend_mod
-        jl.seval(f"tmp_arr = {info['arraytype']}(Float32.(zeros(2)))")
-        self.backend = jl.seval("KernelAbstractions.get_backend(tmp_arr)")
+        # the backend of a temporary array, in a `let` block so that no global is left behind in Main
+        self.backend = jl.seval(f"let a = {info['arraytype']}(zeros(Float32, 2)); KernelAbstractions.get_backend(a); end")
         self.arraytype = info["arraytype"]
-        jl.seval("tmp_arr = nothing; GC.gc()")  # free temporary array
 
         # Select device
         try:
@@ -518,6 +531,21 @@ class JuliaFunctions(GPUBackend):
         kernel_name = kernel_instance.name
         self.kernel_source = kernel_instance.kernel_source
 
+        # The kernel source is evaluated once, in a module of its own to avoid name conflicts. The tunable parameters are
+        # passed to the kernel as `Val` arguments on launch, so that Julia compiles a specialization per configuration and
+        # reuses everything else, instead of defining (and compiling) the whole module again for every configuration.
+        try:
+            if kernel_code not in self.kernel_modules:
+                self.kernel_modules[kernel_code] = self.define_kernel_module(kernel_code)
+            function = getattr(self.kernel_modules[kernel_code], kernel_name)
+            return JuliaKernel(
+                function, tuple(kernel_instance.params.values()), getattr(kernel_instance, "ndrange", None)
+            )    # important: the order of params must match the order in the kernel definition
+        except Exception as e:
+            raise SkippableFailure(f"Failed to compile Julia kernel: {e} \n{kernel_code}")
+
+    def define_kernel_module(self, kernel_code):
+        """Evaluate the kernel source in a new anonymous Julia module (not bound in Main) and return the module."""
         # Extract all 'using' statements and check for required packages
         uses = []
         for line in kernel_code.splitlines():
@@ -528,29 +556,7 @@ class JuliaFunctions(GPUBackend):
                     uses.append(part.replace("import ", "").replace("using ", "").strip())
         for package in uses:
             self.check_package_and_install(package, allow_install=False)
-
-        # Wrap in a module to avoid name conflicts
-        if self.backend_name == "cpu":
-            module_code = f"""
-module KernelTunerUserKernel
-    {kernel_code}
-end
-            """
-        else:
-            module_code = f"""
-module KernelTunerUserKernel
-    using {self.backend_using}
-    {kernel_code}
-end
-            """
-        try:
-            jl.seval(module_code)
-            function = jl.seval(f"KernelTunerUserKernel.{kernel_name}")
-            return JuliaKernel(
-                function, tuple(kernel_instance.params.values()), getattr(kernel_instance, "ndrange", None)
-            )    # important: the order of params must match the order in the kernel definition
-        except Exception as e:
-            raise SkippableFailure(f"Failed to compile Julia kernel: {e} \n{module_code}")
+        return new_julia_module("KernelTunerUserKernel", f"{self.backend_using}\n{kernel_code}")
 
     # -------------------------
     # Kernel launch and timing
@@ -683,11 +689,7 @@ end
     @staticmethod
     def memcpy_htod(dest, src):
         """Perform a host to device memory copy."""
-        dest_ptr = repr(jl.UInt64(jl.pointer_from_objref(dest)))
-        jl.dest_tmp = dest
-        jl.src_tmp = src
-        jl.seval("copyto!(dest_tmp, Array(src_tmp))")
-        assert dest_ptr == repr(jl.UInt64(jl.pointer_from_objref(jl.dest_tmp)))
+        helper.copy_to_device(dest, src)
 
     def copy_constant_memory_args(self, cmem_args):
         raise NotImplementedError(

@@ -29,6 +29,9 @@ function host_array(a, dtype=nothing)
     return eltype(host) === T ? host : convert(Array{T}, host)
 end
 
+# Copy the host array `src` into the device array `dest`, in place.
+copy_to_device(dest, src) = (copyto!(dest, Array(src)); nothing)
+
 function to_gpuarray(a)
     # ensure we have a separate copy to avoid unintended side effects; for arrays, the conversion to a GPU array
     # already copies, while a deepcopy of a view would needlessly copy its entire parent array
@@ -43,12 +46,15 @@ end
 # - if it names a Julia type, to that type, looked up in the module of the kernel (which has the kernel's `using`
 #   statements), then in Main, then among the loaded packages (for qualified names such as "BFloat16s.BFloat16");
 # - otherwise to a Symbol, e.g. "fast" to `:fast`, which the kernel can compare with `F === :fast`.
-# This is how KernelTuner.jl passes Julia types through Kernel Tuner. The results are cached per kernel module.
-const resolved_param_values = Dict{Tuple{Module,String},Any}()
+# This is how KernelTuner.jl passes Julia types through Kernel Tuner. The results are cached per kernel module, weakly,
+# so that the cache does not keep the modules of earlier kernels alive.
+const resolved_param_values = WeakKeyDict{Module,Dict{String,Any}}()
 
 param_value(::Module, value) = value
-param_value(mod::Module, value::AbstractString) =
-    get!(() -> resolve_param_value(mod, String(value)), resolved_param_values, (mod, String(value)))
+function param_value(mod::Module, value::AbstractString)
+    resolved = get!(() -> Dict{String,Any}(), resolved_param_values, mod)
+    return get!(() -> resolve_param_value(mod, String(value)), resolved, String(value))
+end
 
 function resolve_param_value(mod::Module, value::String)
     expr = Meta.parse(value; raise=false)

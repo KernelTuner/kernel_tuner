@@ -110,6 +110,41 @@ def test_compile():
 
 
 @skip_if_no_julia
+def test_compile_defines_kernel_module_once():
+    """The kernel source is evaluated once per source, in a module that is not bound in Julia's Main."""
+    from kernel_tuner.backends import julia
+
+    kernel_sources = KernelSource(kernel_name, kernel_string, "julia")
+    dev = JuliaFunctions(0)
+    functions = []
+    for block_size_x in (32, 64):
+        params = dict(block_size_x=block_size_x)
+        kernel_instance = KernelInstance(kernel_name, kernel_sources, kernel_string, [], None, None, params, [])
+        kernel = dev.compile(kernel_instance)
+        assert kernel.params == (block_size_x,)
+        functions.append(kernel.function)
+    assert len(dev.kernel_modules) == 1
+    assert julia.jl.seval("===")(*functions)  # the same Julia function, specialized on the parameters at launch
+
+    # the backend defines nothing in the user's Main
+    main_names = [str(name) for name in julia.jl.seval("names(Main; all=true)")]
+    for name in ("KernelTunerHelper", "KernelTunerUserKernel", "dest_tmp", "src_tmp", "tmp_arr"):
+        assert name not in main_names
+
+
+@pytest.mark.parametrize(
+    "using, expected",
+    [("using CUDA", "cuda"), ("using AMDGPU", "amd"), ("using oneAPI", "intel"), ("using Metal", "metal")],
+)
+def test_infer_julia_backend(using, expected):
+    """The Julia backend is inferred from the package that the kernel source loads."""
+    kernel_source = KernelSource(kernel_name, f"{using}\n{kernel_string}", "julia")
+    assert kernel_source.infer_julia_backend() == expected
+    with pytest.raises(ValueError):
+        KernelSource(kernel_name, kernel_string, "julia").infer_julia_backend()
+
+
+@skip_if_no_julia
 def test_tune_kernel(env):
     """Run a minimal Julia kernel tuner example."""
     env[0] = kernel_name
