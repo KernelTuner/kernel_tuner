@@ -5,7 +5,8 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 ## Unreleased
 
 ## [1.6.1] - 2026-12-09
-- Improved the Julia backend:
+- Fix HIP device UUID handling for integrated GPUs in #427
+- Improved the Julia backend (#428):
   - GPU detection and backend selection now use GPUDiscovery.jl; backends are named `cuda`, `rocm`, `oneapi`, `metal` and `cpu` (legacy names still work in `compiler_options`).
   - Moved `detect_julia_gpu_backends` to `kernel_tuner.backends.julia`, removed the `julia_backend_available_*` functions, and replaced `supported_float_types` with `float_types()`.
   - Kernels launch only the required work items, as in KernelAbstractions.
