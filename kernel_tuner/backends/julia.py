@@ -30,6 +30,7 @@ import uuid
 from pathlib import Path
 from warnings import warn
 from dataclasses import dataclass
+from typing import Optional
 from time import perf_counter
 
 import numpy as np
@@ -198,7 +199,7 @@ class JuliaKernel:
     """Immutable Julia kernel representation, particularly useful for caching and parallel tuning."""
     function: object
     params: tuple
-    ndrange: tuple = None  # the number of work items, see `run_kernel`
+    ndrange: Optional[tuple] = None  # the number of work items, see `run_kernel`
 
 
 class JuliaFunctions(GPUBackend):
@@ -762,7 +763,8 @@ end
             warn(f"{', '.join(missing)} not found in your Julia environment. Run `{add_command}` to install it.")
             return False
         if not missing:
-            return self.set_preferences(preferences)
+            self.set_preferences(preferences)
+            return True
         try:
             warn(f"{', '.join(missing)} not found, attempting to install it directly.")
             import juliapkg
@@ -798,7 +800,7 @@ end
             )
         }
         if not preferences:
-            return True
+            return
         offline = os.environ.get("JULIA_PKG_OFFLINE")
         os.environ["JULIA_PKG_OFFLINE"] = "true"
         try:
@@ -814,7 +816,6 @@ end
                 del os.environ["JULIA_PKG_OFFLINE"]
             else:
                 os.environ["JULIA_PKG_OFFLINE"] = offline
-        return True
 
     def has_preferences(self, package, preferences):
         """Whether the Julia preferences of ``package`` (in ``PREFERENCE_PACKAGES``) already have these values."""
