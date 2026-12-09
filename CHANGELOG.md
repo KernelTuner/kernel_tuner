@@ -3,21 +3,20 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
+
+## [1.6.1] - 2026-12-09
 - Improved the Julia backend:
-  - String tunable values matching Julia types (such as `"Float16"`) are passed as `Val` types; other strings are passed as Symbols.
-  - Outputs with element types unsupported by NumPy (such as BFloat16) can be verified against answers. Conversion now happens in Julia, including for Julia arrays.
-  - GPU detection now uses GPUDiscovery.jl, which is installed if needed and does not load GPU packages. It detects AMD GPUs without `rocm-smi` and accepts platform names and aliases through `compiler_options`, `GPUDISCOVERY_PLATFORM`, or `GPUDiscovery.set_platform!`. `detect_julia_gpu_backends` moved to `kernel_tuner.backends.julia`; the `julia_backend_available_*` functions were removed.
-  - Backend names now match GPUDiscovery.jl: `cuda`, `rocm`, `oneapi`, `metal`, and `cpu`. Legacy names remain supported in `compiler_options`. `backend_map` fields now follow GPUDiscovery.jl, and `float_types()` replaces `supported_float_types`.
-  - Missing backend packages are installed in Julia’s active environment with `GPUDiscovery.install`.
-  - To match KernelAbstractions behaviour, kernels now launch only the required work items, skipping excess items. Bounds checks are unnecessary, kernels without them no longer risk out-of-bounds writes, and `@kernel unsafe_indices=true` still runs all work items.
-  - AMDGPU.jl uses the local ROCm when one is found, as for CUDA.jl and a local CUDA toolkit, instead of the ROCm it downloads since version 2.12, which fails to load in a process that also loaded the local ROCm. Set `KERNEL_TUNER_JULIA_LOCAL_ROCM=no` to use the downloaded ROCm; unset `LD_LIBRARY_PATH` then if it points to a ROCm (e.g. set by a ROCm module), as the downloaded ROCm fails to start next to it.
-  - Fixed CUDA timing to use CUDA events after the switch to CUDACore.
-  - The kernel source is evaluated once per tuning run instead of for every configuration, and the backend no longer defines modules or globals in Julia's `Main`.
-  - Fixed inferring the AMD backend from `using AMDGPU` in the kernel source.
-  - Fixed the Metal observer on virtual GPUs (such as on GitHub Actions macOS runners), where powermetrics reports no frequency or load: it now warns and omits fields without measurements.
-- Fixed `run_kernel` with Julia vector values for `grid_div_x/y/z`.
-- `block_size_names` now accepts tuples and no longer modifies the input list.
-- The AMD observers import `amdsmi` from ROCm (`$ROCM_PATH/share/amd_smi`) when it is not installed, so it needs no installation and matches the installed ROCm, also in Python environments that are recreated, such as those of juliapkg and CondaPkg.jl.
+  - GPU detection and backend selection now use GPUDiscovery.jl; backends are named `cuda`, `rocm`, `oneapi`, `metal` and `cpu` (legacy names still work in `compiler_options`).
+  - Moved `detect_julia_gpu_backends` to `kernel_tuner.backends.julia`, removed the `julia_backend_available_*` functions, and replaced `supported_float_types` with `float_types()`.
+  - Kernels launch only the required work items, as in KernelAbstractions.
+  - Julia types can be tunable values (e.g. `"Float16"`), and outputs of types unsupported by NumPy (e.g. BFloat16) can be verified.
+  - AMDGPU.jl uses a local ROCm when found (`KERNEL_TUNER_JULIA_LOCAL_ROCM=no` to disable).
+  - The kernel source is evaluated once per tuning run, and nothing is defined in Julia's `Main`.
+  - Fixed CUDA event timing, inferring the AMD backend from the kernel source, and the Metal observer on virtual GPUs.
+- Fixed `run_kernel` with Julia vectors for `grid_div_x/y/z`.
+- `block_size_names` accepts tuples and no longer modifies its input.
+- The AMD observers use the `amdsmi` that ships with ROCm when it is not installed.
+- Fixed a bug involving PyMoo calling CostFunc wrong.
 
 ## [1.6.0] - 2026-11-13
 - Extended Julia functionality:
