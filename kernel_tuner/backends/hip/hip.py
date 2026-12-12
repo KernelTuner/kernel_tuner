@@ -9,7 +9,7 @@ import uuid
 import numpy as np
 
 from kernel_tuner.backends.backend import GPUBackend
-from kernel_tuner.backends.hip.util import hip_check
+from kernel_tuner.backends.hip.util import get_device_properties, hip_check, to_str
 from kernel_tuner.observers.hip import HipRuntimeObserver
 
 try:
@@ -88,10 +88,9 @@ class HipFunctions(GPUBackend):
         logging.debug("HipFunction instantiated")
 
         # Get device properties
-        props = hip.hipDeviceProp_t()
-        hip_check(hip.hipGetDeviceProperties(props, device))
+        props = get_device_properties(device)
 
-        self.name = props.name.decode("utf-8")
+        self.name = to_str(props.name)
         self.max_threads = props.maxThreadsPerBlock
         self.device = device
         self.compiler_options = compiler_options or []
@@ -199,12 +198,11 @@ class HipFunctions(GPUBackend):
             hip_check(hiprtc.hiprtcAddNameExpression(prog, expression_name))
 
             # Get device properties
-            props = hip.hipDeviceProp_t()
-            hip_check(hip.hipGetDeviceProperties(props, 0))
+            props = get_device_properties(0)
 
             # Setup compilation options
-            arch = props.gcnArchName
-            cflags = [b"--offload-arch=" + arch]
+            arch = to_str(props.gcnArchName)
+            cflags = [b"--offload-arch=" + arch.encode()]
             cflags.extend([opt.encode() if isinstance(opt, str) else opt for opt in self.compiler_options])
 
             # Compile program
