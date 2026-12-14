@@ -1251,14 +1251,59 @@ class Searchspace:
             )
         return np.random.choice(self.indices, size=num_samples, replace=False)
 
+    def set_warm_start_configs(self, param_configs: List[tuple]):
+        """Register already evaluated configurations to start from, best first (see `kernel_tuner.transfer`).
+
+        These configurations are handed out, each only once and in the given order, by `get_random_sample()` before
+        any random configurations, and the first one is used as the starting point where a strategy needs one.
+        This way, strategies start from these configurations instead of from a random initial sample.
+        """
+        param_configs = [tuple(c) for c in param_configs]
+        for param_config in param_configs:
+            if not self.is_param_config_valid(param_config):
+                raise ValueError(f"Warm start configuration {param_config} is not in the search space")
+        self._warm_start_all = list(param_configs)
+        self._warm_start_configs = list(param_configs)
+        self._warm_start_best = param_configs[0] if len(param_configs) > 0 else None
+
+    def get_warm_start_configs(self) -> List[tuple]:
+        """Get all registered warm start configurations, best first (does not take them)."""
+        return list(getattr(self, "_warm_start_all", []))
+
+    def get_warm_start_best(self) -> Union[tuple, None]:
+        """Get the best of the warm start configurations to use as starting point, or None if there are none."""
+        best = getattr(self, "_warm_start_best", None)
+        if best is not None and best in self._warm_start_configs:
+            # it is used as starting point, so do not hand it out again as a random sample
+            self._warm_start_configs.remove(best)
+        return best
+
+    def pop_warm_start_configs(self, num_configs: int) -> List[tuple]:
+        """Take at most `num_configs` of the remaining warm start configurations, in order."""
+        warm_start_configs = getattr(self, "_warm_start_configs", None)
+        if not warm_start_configs or num_configs <= 0:
+            return []
+        taken = warm_start_configs[:num_configs]
+        del warm_start_configs[:num_configs]
+        return taken
+
     def get_random_sample(self, num_samples: int) -> List[tuple]:
-        """Get the parameter configurations for a random, non-conflicting sample (caution: not unique in consecutive calls)."""
+        """Get the parameter configurations for a random, non-conflicting sample (caution: not unique in consecutive calls).
+
+        If warm start configurations have been registered, the remaining ones are handed out first.
+        """
         if self.size < num_samples:
             warn(
                 f"Too many samples requested ({num_samples}), reducing the number of samples to the searchspace size ({self.size})"
             )
             num_samples = self.size
-        return self.get_param_configs_at_indices(self.get_random_sample_indices(num_samples))
+        warm_start_configs = self.pop_warm_start_configs(num_samples)
+        if len(warm_start_configs) == 0:
+            return self.get_param_configs_at_indices(self.get_random_sample_indices(num_samples))
+        # supplement the warm start configurations with random configurations
+        taken = set(warm_start_configs)
+        random_configs = [c for c in self.get_param_configs_at_indices(self.get_random_sample_indices(num_samples)) if tuple(c) not in taken]
+        return warm_start_configs + random_configs[: num_samples - len(warm_start_configs)]
 
     def get_distributed_random_sample_indices(self, num_samples: int, sampling_factor=10) -> List[int]:
         """Get a distributed random sample of parameter configuration indices. Note: `get_LHS_sample_indices` is likely faster and better distributed."""

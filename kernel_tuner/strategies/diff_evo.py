@@ -112,6 +112,9 @@ def generate_population(tune_params, max_idx, popsize, searchspace, constraint_a
             for key in tune_params:
                 ind.append(random.choice(tune_params[key]))
             population.append(ind)
+    # start with the warm start configurations, if any (see kernel_tuner.transfer)
+    warm_start_configs = [list(c) for c in searchspace.pop_warm_start_configs(len(population))]
+    population[: len(warm_start_configs)] = warm_start_configs
     return population
 
 

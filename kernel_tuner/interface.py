@@ -441,6 +441,17 @@ _tuning_options = Options(
             2. "time_limit": the maximum amount of time in seconds the strategy is allowed to spent on trying to
             find the optimal kernel configuration. There is no default time limit.
 
+            In addition, all strategies can start from the results of earlier tuning sessions of the same kernel,
+            for example on other GPUs, with the following two options (see :mod:`kernel_tuner.transfer`):
+
+            3. "transfer_sources": a list of earlier tuning sessions, each given as the path to a cache file or as
+            a list of results as returned by tune_kernel. The first evaluations are then selected based on these
+            earlier sessions, after which the strategy continues from the evaluated configurations instead of from
+            a random initial sample. These evaluations count towards max_fevals.
+
+            4. "transfer_options": an optional dict with options for the transfer warm start, such as
+            "max_evaluations", the maximum number of evaluations that are selected based on the earlier sessions.
+
             Strategy specific options are explained in :ref:`optimizations`.
 
     """,
@@ -823,9 +834,20 @@ def tune_kernel(
     # Create the budget
     tuning_options["budget"] = util.TuningBudget(time_limit, max_fevals)
 
+    # if earlier tuning sessions are provided, start with a transfer warm start
+    transfer_results, transfer_info = [], None
+    if tuning_options.strategy_options.get("transfer_sources"):
+        from kernel_tuner.transfer import run_transfer_warm_start
+
+        transfer_results, transfer_info = run_transfer_warm_start(searchspace, runner, tuning_options, strategy)
+
     # call the strategy to execute the tuning process
     results = strategy.tune(searchspace, runner, tuning_options)
+    if transfer_results:
+        results = transfer_results + results
     env = runner.get_environment(tuning_options)
+    if transfer_info is not None:
+        env["transfer_warm_start"] = transfer_info
 
     # Shut down the runner
     runner.shutdown()

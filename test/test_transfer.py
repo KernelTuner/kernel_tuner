@@ -1,0 +1,638 @@
+"""Tests for the transfer warm start (kernel_tuner.transfer)."""
+
+import gzip
+import itertools
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import kernel_tuner
+from kernel_tuner.interface import strategy_map
+from kernel_tuner.searchspace import Searchspace
+from kernel_tuner.transfer import (
+    TransferWarmStart,
+    config_key,
+    default_transfer_options,
+    efficiencies,
+    get_transfer_options,
+    load_source,
+)
+from kernel_tuner.util import InvalidConfig
+
+from .context import skip_if_no_pyatf
+
+cache_filename = Path(__file__).parent / "strategies" / "test_cache_file.json"
+simple_cache_filename = Path(__file__).parent / "test_cache_file.json"
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def make_searchspace(num_x=6, num_y=3):
+    tune_params = {"x": list(range(1, num_x + 1)), "y": list(range(1, num_y + 1))}
+    return Searchspace(tune_params, [], 1024)
+
+
+def make_source(searchspace, func):
+    """A source as a dictionary from configuration key to objective value."""
+    return {config_key(c): func(*c) for c in searchspace.list}
+
+
+def run_phase(transfer, target, max_evaluations=100):
+    """Run the portfolio phase against a target given as a dictionary from key to cost, returns the configurations."""
+    evaluated = []
+    while len(evaluated) < max_evaluations:
+        param_config = transfer.next()
+        if param_config is None:
+            break
+        transfer.update(param_config, target[config_key(param_config)])
+        evaluated.append(param_config)
+    return evaluated
+
+
+def portfolio_value(transfer, portfolio):
+    """The objective F of a portfolio for uniform weights: the mean over the sources of the best efficiency."""
+    indices = [transfer.candidates.index(tuple(c)) for c in portfolio]
+    return float(np.mean(np.max(transfer._efficiency[:, indices], axis=1)))
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# options, efficiency, loading sources
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_options_defaults_and_validation():
+    options = get_transfer_options(None)
+    assert set(options.keys()) == set(default_transfer_options.keys())
+    assert options["adaptive"] is True
+    assert get_transfer_options(dict(eta=3))["eta"] == 3
+    with pytest.raises(ValueError):
+        get_transfer_options(dict(unknown_option=1))
+    for invalid in [dict(max_evaluations=0), dict(eta=-1), dict(theta=0), dict(pseudo_count=0), dict(tolerance=-0.1)]:
+        with pytest.raises(ValueError):
+            get_transfer_options(invalid)
+
+
+def test_efficiencies():
+    # minimization: best value divided by the value
+    np.testing.assert_allclose(efficiencies([2.0, 4.0, 8.0]), [1.0, 0.5, 0.25])
+    # maximization: value divided by the best value
+    np.testing.assert_allclose(efficiencies([2.0, 4.0, 8.0], higher_is_better=True), [0.25, 0.5, 1.0])
+    # failed (inf) and missing (nan) configurations have an efficiency of zero
+    np.testing.assert_allclose(efficiencies([2.0, np.inf, np.nan, 4.0]), [1.0, 0.0, 0.0, 0.5])
+    np.testing.assert_allclose(efficiencies([np.inf, np.nan]), [0.0, 0.0])
+    # non-positive values fall back to min-max scaling
+    np.testing.assert_allclose(efficiencies([-1.0, 0.0, 1.0]), [1.0, 0.5, 0.0])
+
+
+def test_load_source_cache_file(tmp_path):
+    param_names = ["block_size_x", "test_string", "test_single", "test_bool", "test_mixed"]
+    values = load_source(cache_filename, param_names, "time")
+    assert len(values) == 15
+    assert "128,alg_2,15,True,2.45" in values
+    assert all(isinstance(v, float) for v in values.values())
+
+    # gzip-compressed cache files, given as string
+    with open(cache_filename) as f:
+        contents = f.read()
+    compressed = tmp_path / "cache.json.gz"
+    with gzip.open(compressed, "wt") as f:
+        f.write(contents)
+    assert load_source(str(compressed), param_names, "time") == values
+
+    # the contents of a cache file as a dictionary
+    assert load_source(json.loads(contents), param_names, "time") == values
+
+    # a source for a different search space is refused
+    with pytest.raises(ValueError):
+        load_source(cache_filename, ["block_size_x"], "time")
+    with pytest.raises(ValueError):
+        load_source(tmp_path / "does_not_exist.json", param_names, "time")
+
+
+def test_load_source_results_and_failures():
+    param_names = ["x", "y"]
+    results = [
+        {"x": 1, "y": 1, "time": 2.0},
+        {"x": 2, "y": 1, "time": "InvalidConfig"},  # old style failure
+        {"x": 3, "y": 1, "time": 1.0, "__error__": InvalidConfig()},  # new style failure
+        {"x": 4, "y": 1, "time": float("nan")},
+        {"x": 1, "y": 1, "time": 3.0},  # duplicate, the first valid value is kept
+    ]
+    values = load_source(results, param_names, "time")
+    assert values == {"1,1": 2.0, "2,1": None, "3,1": None, "4,1": None}
+
+    # dictionary from key to value or to result, where the parameter order of the target is used for the key
+    assert load_source({"1,1": 2.0, "2,1": None, "3,1": "error"}, param_names, "time") == {
+        "1,1": 2.0,
+        "2,1": None,
+        "3,1": None,
+    }
+    assert load_source({"ignored": {"y": 5, "x": 7, "time": 1.5}}, param_names, "time") == {"7,5": 1.5}
+
+    with pytest.raises(ValueError):
+        load_source([{"x": 1, "time": 2.0}], param_names, "time")
+    with pytest.raises(ValueError):
+        load_source(42, param_names, "time")
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# static portfolio
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_static_portfolio_covers_every_source():
+    searchspace = make_searchspace()
+    # three sources with their optimum at different configurations
+    sources = [
+        make_source(searchspace, lambda x, y: 1 + abs(x - 1) + abs(y - 1)),
+        make_source(searchspace, lambda x, y: 1 + abs(x - 6) + abs(y - 3)),
+        make_source(searchspace, lambda x, y: 1 + abs(x - 3) + abs(y - 2)),
+    ]
+    transfer = TransferWarmStart(sources, searchspace, "time")
+    portfolio = transfer.static_portfolio()
+
+    # the first configuration is the one with the best mean efficiency over the sources
+    mean_efficiency = transfer._efficiency.mean(axis=0)
+    assert portfolio[0] == transfer.candidates[int(np.argmax(mean_efficiency))]
+
+    # the portfolio is at most as long as the number of sources and then contains the optimum of every source
+    assert len(portfolio) <= len(sources)
+    assert portfolio_value(transfer, portfolio) == pytest.approx(1.0)
+    assert len(set(portfolio)) == len(portfolio)
+
+    # every prefix is the portfolio of that size
+    for size in range(1, len(portfolio) + 1):
+        assert transfer.static_portfolio(size) == portfolio[:size]
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_static_portfolio_approximation_guarantee(seed):
+    rng = np.random.default_rng(seed)
+    searchspace = make_searchspace(4, 3)
+    sources = [make_source(searchspace, lambda x, y: float(rng.uniform(1, 10))) for _ in range(4)]
+    transfer = TransferWarmStart(sources, searchspace, "time")
+    for size in (1, 2, 3):
+        greedy = portfolio_value(transfer, transfer.static_portfolio(size))
+        optimal = max(portfolio_value(transfer, p) for p in itertools.combinations(transfer.candidates, size))
+        assert greedy >= (1 - 1 / math.e) * optimal - 1e-12
+        if size == 1:
+            assert greedy == pytest.approx(optimal)
+
+
+def test_static_portfolio_failed_and_missing_configurations():
+    searchspace = make_searchspace()
+    complete = make_source(searchspace, lambda x, y: x + y)
+    partial = {"6,3": 1.0, "5,3": 2.0, "1,1": None, "100,100": 0.1}  # the last one is not in the search space
+    transfer = TransferWarmStart([complete, partial], searchspace, "time")
+    assert len(transfer.candidates) == searchspace.size
+    portfolio = transfer.static_portfolio()
+    assert set(portfolio) == {(1, 1), (6, 3)}
+
+    # only configurations that occur in a source are candidates
+    transfer = TransferWarmStart([partial], searchspace, "time")
+    assert set(transfer.candidates) == {(1, 1), (5, 3), (6, 3)}
+    assert transfer.static_portfolio() == [(6, 3)]
+
+
+def test_higher_is_better():
+    searchspace = make_searchspace()
+    source = make_source(searchspace, lambda x, y: x * y)
+    assert TransferWarmStart([source], searchspace, "GFLOP/s", higher_is_better=True).static_portfolio() == [(6, 3)]
+    assert TransferWarmStart([source], searchspace, "time").static_portfolio() == [(1, 1)]
+
+
+def test_no_candidates():
+    searchspace = make_searchspace()
+    transfer = TransferWarmStart([{"100,100": 1.0}], searchspace, "time")
+    assert transfer.next() is None
+    assert transfer.stop_reason == "no_candidates"
+    with pytest.raises(ValueError):
+        TransferWarmStart([], searchspace, "time")
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# adaptive re-weighting
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_initial_weights_are_normalized_priors():
+    searchspace = make_searchspace()
+    sources = [make_source(searchspace, lambda x, y: x + y)] * 3
+    transfer = TransferWarmStart(sources, searchspace, "time")
+    np.testing.assert_allclose(transfer.weights, [0.25] * 4)
+    np.testing.assert_allclose(transfer.ranking_losses, [0.5] * 4)
+    assert transfer.null_weight == pytest.approx(0.25)
+
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(priors=[1, 2, 3], null_prior=2))
+    np.testing.assert_allclose(transfer.weights, np.array([2, 1, 2, 3]) / 8)
+
+    # the null source may not end the portfolio phase before anything has been evaluated
+    with pytest.raises(ValueError):
+        TransferWarmStart(sources, searchspace, "time", options=dict(null_prior=10))
+    with pytest.raises(ValueError):
+        TransferWarmStart(sources, searchspace, "time", options=dict(priors=[1, 2]))
+
+
+def test_ranking_loss():
+    searchspace = make_searchspace()
+    same = make_source(searchspace, lambda x, y: x + 10 * y)
+    opposite = make_source(searchspace, lambda x, y: 100 - x - 10 * y)
+    constant = make_source(searchspace, lambda x, y: 1.0)
+    partial = {"1,1": 1.0, "2,1": 2.0}
+    pseudo_count = 2.0
+    transfer = TransferWarmStart(
+        [same, opposite, constant, partial], searchspace, "time", options=dict(pseudo_count=pseudo_count)
+    )
+
+    # a single evaluation gives no pairs, so nothing changes
+    transfer.update((1, 1), 1.0)
+    np.testing.assert_allclose(transfer.ranking_losses, [0.5] * 5)
+    np.testing.assert_allclose(transfer.weights, [0.2] * 5)
+
+    # three evaluations give three pairs; the target agrees with the first source
+    transfer.update((2, 1), 2.0)
+    transfer.update((3, 2), 5.0)
+    expected = [
+        0.5,  # null source
+        (0.5 * pseudo_count + 0) / (pseudo_count + 3),  # all pairs concordant
+        (0.5 * pseudo_count + 3) / (pseudo_count + 3),  # all pairs discordant
+        (0.5 * pseudo_count + 1.5) / (pseudo_count + 3),  # all pairs tied in the source
+        (0.5 * pseudo_count + 0) / (pseudo_count + 1),  # only one pair is in the source
+    ]
+    np.testing.assert_allclose(transfer.ranking_losses, expected)
+    assert transfer.weights.sum() == pytest.approx(1.0)
+    weights = transfer.source_weights
+    assert weights["source_0"] > weights["source_3"] > transfer.null_weight > weights["source_1"]
+    assert weights["source_2"] == pytest.approx(transfer.null_weight)
+
+    # configurations that are not in any source are ignored
+    before = transfer.weights.copy()
+    transfer.update((100, 100), 1.0)
+    np.testing.assert_allclose(transfer.weights, before)
+
+
+def test_ranking_loss_ties_and_failures():
+    searchspace = make_searchspace()
+    source = {"1,1": 1.0, "2,1": 2.0, "3,1": None, "4,1": None}
+    transfer = TransferWarmStart([source], searchspace, "time", options=dict(tolerance=0.05, pseudo_count=1.0))
+    transfer.update((1, 1), 1.0)
+    # within the tolerance on the target: tied, loss of 1/2
+    transfer.update((2, 1), 1.04)
+    assert transfer._loss_sum[0] == pytest.approx(0.5)
+    assert transfer._num_pairs[0] == 1
+    # failed on the target and in the source, the valid configurations are better in both: concordant
+    transfer.update((3, 1), math.inf)
+    assert transfer._loss_sum[0] == pytest.approx(0.5)
+    assert transfer._num_pairs[0] == 3
+    # both failed in both: tied with (3,1), concordant with the others
+    transfer.update((4, 1), None)
+    assert transfer._loss_sum[0] == pytest.approx(1.0)
+    assert transfer._num_pairs[0] == 6
+
+
+def test_static_equals_adaptive_without_temperature():
+    searchspace = make_searchspace()
+    rng = np.random.default_rng(1)
+    sources = [make_source(searchspace, lambda x, y: float(rng.uniform(1, 10))) for _ in range(4)]
+    target = make_source(searchspace, lambda x, y: float(rng.uniform(1, 10)))
+    static = TransferWarmStart(sources, searchspace, "time").static_portfolio()
+    for options in [dict(adaptive=False), dict(eta=0.0)]:
+        transfer = TransferWarmStart(sources, searchspace, "time", options=options)
+        assert run_phase(transfer, target) == static
+        assert transfer.stop_reason == "no_gain"
+        np.testing.assert_allclose(transfer.weights, [0.2] * 5)
+
+    # also with adaptive weights, the first two configurations are those of the static portfolio
+    transfer = TransferWarmStart(sources, searchspace, "time")
+    assert run_phase(transfer, target, max_evaluations=2) == static[:2]
+
+
+def test_adaptive_follows_related_source():
+    searchspace = make_searchspace(8, 4)
+    rng = np.random.default_rng(3)
+    related = make_source(searchspace, lambda x, y: float(rng.uniform(1, 10)))
+    unrelated = [make_source(searchspace, lambda x, y: float(rng.uniform(1, 10))) for _ in range(3)]
+    target = related  # the target is identical to one of the sources
+    transfer = TransferWarmStart(unrelated + [related], searchspace, "time", options=dict(restart=True))
+    evaluated = run_phase(transfer, target, max_evaluations=12)
+    weights = transfer.source_weights
+    assert max(weights, key=weights.get) == "source_3"
+    assert weights["source_3"] > 0.5
+    # the optimum of the related source, and thereby of the target, is among the evaluated configurations
+    optimum = min(target, key=target.get)
+    assert optimum in [config_key(c) for c in evaluated]
+
+
+def test_null_source_ends_portfolio_phase():
+    searchspace = make_searchspace(8, 4)
+    sources = [
+        make_source(searchspace, lambda x, y: x + 10 * y),
+        make_source(searchspace, lambda x, y: 2 * x + 10 * y + 1),
+    ]
+    # the target orders all configurations in the opposite way
+    target = make_source(searchspace, lambda x, y: 100 - x - 10 * y)
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(restart=True))
+    evaluated = run_phase(transfer, target, max_evaluations=20)
+    assert transfer.stop_reason == "null_source"
+    assert transfer.null_weight > 0.5
+    assert 2 <= len(evaluated) < 20
+
+    # without adaptive weights, the null source has no influence
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(restart=True, adaptive=False))
+    assert len(run_phase(transfer, target, max_evaluations=20)) == 20
+
+
+def test_restart():
+    searchspace = make_searchspace()
+    source = make_source(searchspace, lambda x, y: x + y)
+    target = source
+    transfer = TransferWarmStart([source], searchspace, "time")
+    assert run_phase(transfer, target) == [(1, 1)]
+    assert transfer.stop_reason == "no_gain"
+
+    # with restart, the portfolio phase continues with the next best configurations
+    transfer = TransferWarmStart([source], searchspace, "time", options=dict(restart=True))
+    evaluated = run_phase(transfer, target, max_evaluations=4)
+    assert evaluated[0] == (1, 1)
+    assert set(evaluated[1:3]) == {(1, 2), (2, 1)}
+    assert len(set(evaluated)) == 4
+    assert transfer.num_restarts == 3
+
+    # until all candidates have been evaluated
+    transfer = TransferWarmStart([source], searchspace, "time", options=dict(restart=True))
+    assert len(run_phase(transfer, target, max_evaluations=1000)) == searchspace.size
+    assert transfer.stop_reason == "no_gain"
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# hand-over through the search space
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def test_searchspace_warm_start_configs():
+    searchspace = make_searchspace()
+    assert searchspace.get_warm_start_best() is None
+    assert searchspace.get_warm_start_configs() == []
+    assert len(searchspace.get_random_sample(4)) == 4
+
+    warm_start = [(3, 2), (1, 1), (6, 3)]
+    searchspace.set_warm_start_configs(warm_start)
+    assert searchspace.get_warm_start_configs() == warm_start
+
+    # the warm start configurations are handed out first and only once, supplemented with random configurations
+    sample = searchspace.get_random_sample(2)
+    assert sample == warm_start[:2]
+    sample = searchspace.get_random_sample(5)
+    assert sample[0] == (6, 3)
+    assert len(sample) == 5 and len(set(sample)) == 5
+    assert all(searchspace.is_param_config_valid(c) for c in sample)
+    assert searchspace.get_warm_start_configs() == warm_start
+
+    # the best configuration is the starting point, and is then not handed out again
+    searchspace.set_warm_start_configs(warm_start)
+    assert searchspace.get_warm_start_best() == (3, 2)
+    assert searchspace.get_random_sample(2) == [(1, 1), (6, 3)]
+    assert searchspace.get_warm_start_best() == (3, 2)
+
+    with pytest.raises(ValueError):
+        searchspace.set_warm_start_configs([(100, 100)])
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# integration with tune_kernel, in simulation mode
+# --------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def vector_add():
+    kernel_string = """
+    __global__ void vector_add(float *c, float *a, float *b, int n) {
+        int i = blockIdx.x * block_size_x + threadIdx.x;
+        if (i<n) {
+            c[i] = a[i] + b[i];
+        }
+    }
+    """
+    size = 100
+    a = np.random.randn(size).astype(np.float32)
+    b = np.random.randn(size).astype(np.float32)
+    c = np.zeros_like(b)
+    n = np.int32(size)
+    args = [c, a, b, n]
+    tune_params = dict()
+    tune_params["block_size_x"] = [128 + 64 * i for i in range(15)]
+    tune_params["test_string"] = ["alg_1", "alg_2"]
+    tune_params["test_single"] = [15]
+    tune_params["test_bool"] = [True, False]
+    tune_params["test_mixed"] = ["test", 1, True, 2.45]
+    return ["vector_add", kernel_string, size, args, tune_params]
+
+
+restrictions = ["test_string == 'alg_2'", "test_bool == True", "test_mixed == 2.45"]
+
+
+def target_cache():
+    with open(cache_filename) as f:
+        return json.load(f)["cache"]
+
+
+def make_sources():
+    """Three earlier sessions on the search space of the test cache file: one equal to the target and two others."""
+    cache = target_cache()
+    rng = np.random.default_rng(0)
+    equal = {key: entry["time"] for key, entry in cache.items()}
+    shuffled = dict(zip(cache.keys(), rng.permutation(list(equal.values())).tolist()))
+    partial = [dict(entry) for entry in list(cache.values())[:5]]  # as a list of results
+    return [equal, shuffled, partial]
+
+
+def tune(vector_add, strategy, strategy_options, cache=cache_filename, **kwargs):
+    return kernel_tuner.tune_kernel(
+        *vector_add,
+        restrictions=kwargs.pop("restrictions", restrictions),
+        strategy=strategy,
+        strategy_options=strategy_options,
+        verbose=False,
+        quiet=True,
+        cache=cache,
+        simulation_mode=True,
+        **kwargs,
+    )
+
+
+def unique_valid_keys(results, tune_params):
+    keys = []
+    for result in results:
+        key = ",".join(str(result[k]) for k in tune_params)
+        if not isinstance(result.get("time"), InvalidConfig) and "__error__" not in result and key not in keys:
+            keys.append(key)
+    return keys
+
+
+strategies = []
+for s in strategy_map.keys():
+    if s == "brute_force":
+        continue
+    elif "pyatf" in s.lower():
+        strategies.append(pytest.param(s, marks=skip_if_no_pyatf))
+    else:
+        strategies.append(s)
+
+
+@pytest.mark.parametrize("strategy", strategies)
+def test_transfer_warm_start_with_every_strategy(vector_add, strategy):
+    if strategy == "skopt":
+        pytest.importorskip("skopt")
+    options = dict(popsize=5, neighbor="adjacent")
+    if hasattr(strategy_map[strategy], "_options"):
+        options = {opt: val for opt, val in options.items() if opt in strategy_map[strategy]._options}
+    options["max_fevals"] = 10
+    options["transfer_sources"] = make_sources()
+    options["transfer_options"] = dict(max_evaluations=3)
+
+    cache = cache_filename
+    local_restrictions = restrictions
+    if strategy == "pyatf_strategies":
+        # pyATF can't handle non-number tune parameters
+        vector_add[-1] = {"block_size_x": [128 + 64 * i for i in range(15)]}
+        local_restrictions = []
+        cache = simple_cache_filename
+        with open(simple_cache_filename) as f:
+            options["transfer_sources"] = [{k: v["time"] for k, v in json.load(f)["cache"].items()}]
+    tune_params = vector_add[-1]
+
+    results, env = tune(vector_add, strategy, options, cache=cache, restrictions=local_restrictions)
+
+    # the budget is respected, including the evaluations of the portfolio phase
+    assert len(results) > 0
+    assert len(unique_valid_keys(results, tune_params)) <= options["max_fevals"]
+
+    # the portfolio phase comes first and is reported
+    info = env["transfer_warm_start"]
+    assert 1 <= info["num_evaluations"] <= 3
+    assert info["stop_reason"] in ["max_evaluations", "no_gain", "null_source"]
+    for step, result in zip(info["steps"], results):
+        assert tuple(result[k] for k in tune_params) == tuple(step["config"])
+        assert result["time"] == step["cost"]
+    assert sum(info["source_weights"].values()) + info["null_weight"] == pytest.approx(1.0)
+
+    # the first source is equal to the target, so its optimum is found within the portfolio phase
+    optimum = min(r["time"] for r in results[: info["num_evaluations"]])
+    with open(cache) as f:
+        assert optimum == min(entry["time"] for entry in json.load(f)["cache"].values())
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    ["genetic_algorithm", "simulated_annealing", "greedy_ils", "greedy_mls", "diff_evo", "pso", "firefly_algorithm",
+     "dual_annealing", "basinhopping", "minimize", "random_sample", "bayes_opt"],
+)  # fmt: skip
+def test_hand_over_starts_from_evaluated_configurations(vector_add, strategy):
+    options = dict(popsize=5)
+    options = {opt: val for opt, val in options.items() if opt in strategy_map[strategy]._options}
+    options.update(max_fevals=12, transfer_sources=make_sources(), transfer_options=dict(max_evaluations=4))
+    results, env = tune(vector_add, strategy, options)
+    info = env["transfer_warm_start"]
+    num_evaluations = info["num_evaluations"]
+    assert num_evaluations >= 2
+    portfolio = results[:num_evaluations]
+    best = min(portfolio, key=lambda r: r["time"])
+
+    # the first configuration that the strategy evaluates is the best configuration of the portfolio phase
+    assert len(results) > num_evaluations
+    assert results[num_evaluations]["block_size_x"] == best["block_size_x"]
+
+
+def test_without_transfer_sources_nothing_changes(vector_add):
+    results, env = tune(vector_add, "genetic_algorithm", dict(max_fevals=10, popsize=5))
+    assert "transfer_warm_start" not in env
+    assert len(results) > 0
+
+
+def test_max_evaluations(vector_add):
+    sources = make_sources()
+    restart = dict(restart=True, adaptive=False)
+
+    # by default the size of the population of the strategy
+    _, env = tune(
+        vector_add, "genetic_algorithm", dict(max_fevals=14, popsize=6, transfer_sources=sources, transfer_options=restart)
+    )
+    assert env["transfer_warm_start"]["max_evaluations"] == 6
+    assert env["transfer_warm_start"]["num_evaluations"] == 6
+
+    # never more than half of the budget
+    _, env = tune(
+        vector_add, "genetic_algorithm", dict(max_fevals=6, popsize=6, transfer_sources=sources, transfer_options=restart)
+    )
+    assert env["transfer_warm_start"]["max_evaluations"] == 3
+    results, env = tune(
+        vector_add,
+        "simulated_annealing",
+        dict(max_fevals=6, transfer_sources=sources, transfer_options=dict(max_evaluations=100, **restart)),
+    )
+    assert env["transfer_warm_start"]["num_evaluations"] == 3
+    assert len(unique_valid_keys(results, vector_add[-1])) <= 6
+
+    # without restart, the static portfolio ends when the sources are exhausted
+    _, env = tune(
+        vector_add,
+        "genetic_algorithm",
+        dict(max_fevals=14, transfer_sources=sources, transfer_options=dict(adaptive=False, max_evaluations=10)),
+    )
+    assert env["transfer_warm_start"]["stop_reason"] == "no_gain"
+    assert env["transfer_warm_start"]["num_evaluations"] <= len(sources)
+
+
+def test_transfer_sources_as_cache_files(vector_add, tmp_path):
+    with open(cache_filename) as f:
+        contents = json.load(f)
+    # an earlier session in which block size 448 was by far the best
+    for entry in contents["cache"].values():
+        entry["time"] = 0.001 if entry["block_size_x"] == 448 else entry["time"] * 2
+    source_file = tmp_path / "other_gpu.json"
+    with open(source_file, "w") as f:
+        json.dump(contents, f)
+
+    for sources in [[source_file], [str(source_file)], str(source_file)]:
+        results, env = tune(vector_add, "simulated_annealing", dict(max_fevals=5, transfer_sources=sources))
+        assert results[0]["block_size_x"] == 448
+        assert env["transfer_warm_start"]["sources"] == ["other_gpu.json"]
+
+
+def test_unrelated_sources_end_portfolio_phase(vector_add):
+    cache = target_cache()
+    worst = max(entry["time"] for entry in cache.values())
+    # two earlier sessions that rank all configurations in the opposite way of the target
+    sources = [{key: worst - entry["time"] + 0.001 * (i + 1) for key, entry in cache.items()} for i in range(2)]
+    options = dict(
+        max_fevals=15,
+        popsize=6,
+        transfer_sources=sources,
+        transfer_options=dict(max_evaluations=7, restart=True, tolerance=0.0),
+    )
+    results, env = tune(vector_add, "genetic_algorithm", options)
+    info = env["transfer_warm_start"]
+    assert info["stop_reason"] == "null_source"
+    assert info["num_evaluations"] < 7
+    assert info["null_weight"] > 0.5
+    # the strategy continues with the remaining budget
+    assert len(unique_valid_keys(results, vector_add[-1])) > info["num_evaluations"]
+
+
+def test_invalid_use(vector_add):
+    with pytest.raises(ValueError):
+        tune(vector_add, "genetic_algorithm", dict(max_fevals=10, transfer_sources=make_sources(), transfer_options=dict(k=3)))
+    with pytest.raises(ValueError):
+        tune(
+            vector_add,
+            "nsga2",
+            dict(max_fevals=10, transfer_sources=make_sources()),
+            objective=["time", "benchmark_time"],
+            objective_higher_is_better=[False, False],
+        )

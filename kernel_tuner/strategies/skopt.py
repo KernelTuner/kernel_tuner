@@ -83,6 +83,10 @@ def tune(searchspace: Searchspace, runner, tuning_options):
     if x0 is not None:
         batch.insert(0, searchspace.get_param_indices(x0))
 
+    # Add the warm start configurations, if any (see kernel_tuner.transfer)
+    for position, param_config in enumerate(searchspace.pop_warm_start_configs(searchspace.size)):
+        batch.insert(position + 1, searchspace.get_param_indices(param_config))
+
     try:
         while eval_count < max_fevals:
             if not batch:

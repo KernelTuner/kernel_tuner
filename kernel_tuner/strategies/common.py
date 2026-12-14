@@ -49,11 +49,13 @@ def make_strategy_options_doc(strategy_options):
 def get_options(strategy_options, options, unsupported=None):
     """Get the strategy-specific options or their defaults from user-supplied strategy_options."""
     accepted = list(options.keys()) + ["max_fevals", "time_limit", "x0", "searchspace_construction_options"]
+    # options of the transfer warm start, which is handled before the strategy starts (see kernel_tuner.transfer)
+    transfer_options = ["transfer_sources", "transfer_options"]
     if unsupported:
         for key in unsupported:
             accepted.remove(key)
     for key in strategy_options:
-        if key not in accepted:
+        if key not in accepted and key not in transfer_options:
             raise ValueError(f"Unrecognized option {key} in strategy_options (allowed: {accepted})")
     assert isinstance(options, dict)
     return [strategy_options.get(opt, default) for opt, (_, default) in options.items()]
@@ -236,7 +238,9 @@ class CostFunc:
             x0 = self.tuning_options.strategy_options.x0
             assert isinstance(x0, (tuple, list)) and len(x0) == len(values), f"Invalid x0: {x0}, expected number of parameters of `tune_params` to match ({len(values)})"
         else:
-            x0 = None
+            # if there is no user-specified starting point, start from the best warm start configuration, if any
+            x0 = self.searchspace.get_warm_start_best()
+            x0 = list(x0) if x0 is not None else None
 
         if self.scaling:
             eps = np.amin([1.0 / len(v) for v in values])

@@ -1,0 +1,501 @@
+"""Transfer warm start: let any optimization algorithm start from the results of earlier tuning sessions.
+
+The results of earlier tuning sessions of the same kernel (the *sources*, for example cache files obtained on other
+GPUs or with other inputs) are used to select the first configurations that are evaluated in a new tuning session
+(the *target*). This happens in a *portfolio phase* of at most ``max_evaluations`` evaluations, which takes the place
+of the initial sample of the optimization algorithm. After that, the evaluated configurations are handed over to the
+optimization algorithm, which continues as usual with the remaining budget.
+
+In each step of the portfolio phase, the configuration is selected that adds the most to what the already evaluated
+configurations achieve on the sources, weighted by how relevant each source appears to be for the target. The
+relevance of a source is determined from how well it ranks the configurations that have been evaluated on the target
+so far. A *null source*, which represents the case that none of the sources are related to the target, ends the
+portfolio phase early when the sources disagree with what is observed on the target.
+
+The transfer warm start is enabled by passing ``transfer_sources`` in the ``strategy_options`` of ``tune_kernel``,
+and works with every strategy:
+
+.. code-block:: python
+
+    tune_kernel(..., strategy="genetic_algorithm",
+                strategy_options=dict(max_fevals=200, transfer_sources=["cache_A100.json", "cache_A6000.json"]))
+
+Optionally, ``transfer_options`` can be passed in the ``strategy_options`` as well, see ``default_transfer_options``.
+"""
+
+import logging
+import math
+from pathlib import Path
+from warnings import warn
+
+import numpy as np
+
+from kernel_tuner import util
+from kernel_tuner.searchspace import Searchspace
+
+#: The options that can be set with ``strategy_options["transfer_options"]``, with their description and default.
+default_transfer_options = dict(
+    max_evaluations=(
+        "maximum number of evaluations in the portfolio phase. If None, the size of the initial sample or population "
+        "of the strategy is used where known. Never more than half of max_fevals",
+        None,
+    ),
+    adaptive=(
+        "re-weight the sources after every evaluation on how well they rank the configurations evaluated so far. "
+        "If False, all sources keep their prior weight (static portfolio)",
+        True,
+    ),
+    eta=("temperature of the source weights: the higher, the faster sources that rank poorly lose weight", 10.0),
+    theta=("the portfolio phase ends when the weight of the null source exceeds this threshold", 0.5),
+    pseudo_count=(
+        "number of pseudo-pairs that shrink the ranking loss of a source towards 1/2 when few pairs are available",
+        2.0,
+    ),
+    tolerance=("relative difference in objective value below which two configurations are considered tied", 0.01),
+    priors=("prior weight per source (list in the order of transfer_sources). If None, uniform", None),
+    null_prior=("prior weight of the null source. If None, equal to the mean prior of the sources", None),
+    restart=(
+        "when no configuration adds anything on the sources anymore, continue with a new portfolio on the "
+        "remaining configurations instead of ending the portfolio phase",
+        False,
+    ),
+)
+
+# names of strategy options that set the size of the initial sample or population, used for the default max_evaluations
+_initial_sample_size_options = ("popsize", "pop_size", "num_particles", "pack_size", "num_initial", "B")
+_fallback_max_evaluations = 10
+
+# loaded source files by (path, modification time, objective, parameter names), as the same sources are typically
+# used for many tuning sessions in the same process (e.g. when simulating)
+_source_file_cache = {}
+_source_file_cache_size = 32
+
+
+def get_transfer_options(transfer_options: dict = None) -> dict:
+    """Return the transfer options with the defaults filled in, raises a ValueError on unknown options."""
+    transfer_options = dict(transfer_options or {})
+    for key in transfer_options:
+        if key not in default_transfer_options:
+            raise ValueError(
+                f"Unrecognized option {key} in transfer_options (allowed: {list(default_transfer_options.keys())})"
+            )
+    options = {key: transfer_options.get(key, default) for key, (_, default) in default_transfer_options.items()}
+    if options["max_evaluations"] is not None and options["max_evaluations"] < 1:
+        raise ValueError("transfer_options: max_evaluations must be at least 1")
+    if options["eta"] < 0:
+        raise ValueError("transfer_options: eta must be non-negative")
+    if not 0 < options["theta"] <= 1:
+        raise ValueError("transfer_options: theta must be in (0, 1]")
+    if options["pseudo_count"] <= 0:
+        raise ValueError("transfer_options: pseudo_count must be positive")
+    if options["tolerance"] < 0:
+        raise ValueError("transfer_options: tolerance must be non-negative")
+    return options
+
+
+def config_key(param_config) -> str:
+    """The key of a parameter configuration, the same as is used in cache files."""
+    return ",".join([str(v) for v in param_config])
+
+
+def _objective_value(entry, objective: str):
+    """The objective value of a cache entry or result as a float, or None if the configuration failed."""
+    if isinstance(entry, dict):
+        if "__error__" in entry:
+            return None
+        entry = entry.get(objective)
+    if isinstance(entry, bool) or not isinstance(entry, (int, float, np.integer, np.floating)):
+        return None
+    value = float(entry)
+    return value if math.isfinite(value) else None
+
+
+def load_source(source, param_names: list, objective: str) -> dict:
+    """Load the results of an earlier tuning session.
+
+    :param source: one of: the path to a Kernel Tuner cache file (``.json`` or ``.json.gz``); the contents of such a
+        file as a dictionary; a list of results as returned by ``tune_kernel``; or a dictionary that maps
+        configuration keys (parameter values joined by commas) to objective values or results.
+    :param param_names: the names of the tunable parameters of the target, in order.
+    :param objective: the name of the objective.
+
+    :returns: a dictionary that maps configuration keys to the objective value, or None for failed configurations.
+    :rtype: dict
+    """
+    param_names = list(param_names)
+    if isinstance(source, (str, Path)):
+        path = str(source)
+        if not Path(path).is_file():
+            raise ValueError(f"Transfer source {path} does not exist")
+        cache_key = (str(Path(path).resolve()), Path(path).stat().st_mtime_ns, objective, tuple(param_names))
+        if cache_key not in _source_file_cache:
+            while len(_source_file_cache) >= _source_file_cache_size:
+                _source_file_cache.pop(next(iter(_source_file_cache)))
+            _source_file_cache[cache_key] = load_source(util.read_cache(path, open_cache=False), param_names, objective)
+        return dict(_source_file_cache[cache_key])
+
+    if isinstance(source, dict) and isinstance(source.get("cache"), dict):
+        source_param_names = source.get("tune_params_keys")
+        if source_param_names is not None and set(source_param_names) != set(param_names):
+            raise ValueError(
+                f"Transfer source has different tunable parameters ({list(source_param_names)}) than the "
+                f"target ({param_names}); sources must be earlier tuning sessions on the same search space"
+            )
+        entries = source["cache"].items()
+    elif isinstance(source, dict):
+        entries = source.items()
+    elif isinstance(source, (list, tuple)):
+        entries = [(None, entry) for entry in source]
+    else:
+        raise ValueError(f"Unsupported type of transfer source: {type(source)}")
+
+    values = {}
+    for key, entry in entries:
+        # build the key from the parameter values where possible, so the order of the parameters is that of the target
+        if isinstance(entry, dict) and all(name in entry for name in param_names):
+            key = config_key([entry[name] for name in param_names])
+        elif key is None:
+            raise ValueError("Results in a transfer source must contain the values of all tunable parameters")
+        value = _objective_value(entry, objective)
+        # when a configuration occurs more than once (e.g. in a list of results), keep the best valid value
+        if key in values and values[key] is not None:
+            continue
+        values[key] = value
+    return values
+
+
+def efficiencies(values: np.ndarray, higher_is_better: bool = False) -> np.ndarray:
+    """Normalize objective values to the efficiency in [0, 1]: the fraction of the best value that is achieved.
+
+    Failed (inf) and missing (nan) configurations get an efficiency of zero.
+    """
+    values = np.asarray(values, dtype=float)
+    valid = np.isfinite(values)
+    result = np.zeros(values.shape)
+    if not valid.any():
+        return result
+    if higher_is_better:
+        best = values[valid].max()
+        if best > 0:
+            result[valid] = np.clip(values[valid] / best, 0.0, 1.0)
+    else:
+        best = values[valid].min()
+        if best > 0:
+            result[valid] = np.clip(best / values[valid], 0.0, 1.0)
+        else:
+            # efficiency as a ratio is undefined for non-positive values, fall back to min-max scaling
+            worst = values[valid].max()
+            result[valid] = 1.0 if worst == best else (worst - values[valid]) / (worst - best)
+    return result
+
+
+def _order(a: float, b: float, tolerance: float) -> int:
+    """Compare two costs (lower is better, inf is failed): -1 if a is better, 1 if b is better, 0 if tied."""
+    a_failed, b_failed = not math.isfinite(a), not math.isfinite(b)
+    if a_failed or b_failed:
+        if a_failed and b_failed:
+            return 0
+        return 1 if a_failed else -1
+    if abs(a - b) <= tolerance * min(abs(a), abs(b)):
+        return 0
+    return -1 if a < b else 1
+
+
+class TransferWarmStart:
+    """Selects the configurations of the portfolio phase and keeps track of the relevance of each source.
+
+    The candidates are the configurations of the search space that occur in at least one source. This class does not
+    evaluate anything by itself: use ``next()`` to get the next configuration and ``update()`` to report its result.
+    """
+
+    def __init__(self, sources, searchspace: Searchspace, objective: str, higher_is_better=False, options=None):
+        """Create a transfer warm start.
+
+        :param sources: the earlier tuning sessions, as a list of sources that are accepted by ``load_source``.
+        :param searchspace: the search space of the target.
+        :param objective: the name of the objective.
+        :param higher_is_better: whether the objective is maximized.
+        :param options: the transfer options, see ``default_transfer_options``.
+        """
+        self.options = get_transfer_options(options)
+        self.objective = objective
+        self.higher_is_better = bool(higher_is_better)
+
+        if isinstance(sources, (str, Path, dict)):
+            sources = [sources]  # a single source
+        sources = list(sources)
+        self.source_names = [
+            Path(str(s)).name if isinstance(s, (str, Path)) else f"source_{i}" for i, s in enumerate(sources)
+        ]
+        if len(sources) == 0:
+            raise ValueError("At least one transfer source is required")
+        self.num_sources = len(sources)
+
+        # load the sources and restrict them to the configurations of the target search space
+        param_names = list(searchspace.tune_params.keys())
+        archives = [load_source(source, param_names, objective) for source in sources]
+        in_any_source = set().union(*[archive.keys() for archive in archives])
+        self.candidates = [tuple(c) for c in searchspace.list if config_key(c) in in_any_source]
+        keys = [config_key(c) for c in self.candidates]
+        self._index = {key: i for i, key in enumerate(keys)}
+        num_candidates = len(keys)
+
+        # per source: cost (lower is better; inf if failed, nan if not in the source) and efficiency per candidate
+        self._cost = np.full((self.num_sources, num_candidates), np.nan)
+        self._efficiency = np.zeros((self.num_sources, num_candidates))
+        for i, archive in enumerate(archives):
+            for j, key in enumerate(keys):
+                if key in archive:
+                    value = archive[key]
+                    self._cost[i, j] = np.inf if value is None else (-value if self.higher_is_better else value)
+            raw = -self._cost[i] if self.higher_is_better else self._cost[i]
+            self._efficiency[i] = efficiencies(raw, self.higher_is_better)
+            if num_candidates > 0 and not np.isfinite(self._cost[i]).any():
+                warn(f"Transfer source {self.source_names[i]} has no valid configurations in the target search space")
+
+        # priors, with the null source at index 0
+        priors = self.options["priors"]
+        if priors is None:
+            priors = np.ones(self.num_sources)
+        priors = np.asarray(priors, dtype=float)
+        if priors.shape != (self.num_sources,) or (priors < 0).any() or priors.sum() <= 0:
+            raise ValueError("transfer_options: priors must be a non-negative weight for each source")
+        null_prior = self.options["null_prior"]
+        if null_prior is None:
+            null_prior = priors.mean()
+        if null_prior < 0:
+            raise ValueError("transfer_options: null_prior must be non-negative")
+        self._priors = np.concatenate(([null_prior], priors))
+        if self._priors[0] / self._priors.sum() > self.options["theta"]:
+            raise ValueError(
+                "transfer_options: the prior weight of the null source exceeds theta, "
+                "so the portfolio phase would end before the first evaluation"
+            )
+
+        # state
+        self.evaluated = []  # (candidate index, cost on the target) in order of evaluation
+        self._selected = np.zeros(num_candidates, dtype=bool)
+        self._reference = np.zeros(self.num_sources)  # best efficiency of the evaluated configurations per source
+        self._loss_sum = np.zeros(self.num_sources)
+        self._num_pairs = np.zeros(self.num_sources)
+        self.num_restarts = 0
+        self.stop_reason = None
+        self.weights = self._compute_weights()
+
+    # ------------------------------------------------------------------------------------------------------------
+    # relevance of the sources
+    # ------------------------------------------------------------------------------------------------------------
+
+    @property
+    def ranking_losses(self) -> np.ndarray:
+        """The ranking loss of each source (index 0 is the null source), shrunk towards 1/2 by the pseudo-count."""
+        n0 = self.options["pseudo_count"]
+        losses = (0.5 * n0 + self._loss_sum) / (n0 + self._num_pairs)
+        return np.concatenate(([0.5], losses))
+
+    @property
+    def null_weight(self) -> float:
+        """The weight of the null source."""
+        return float(self.weights[0])
+
+    @property
+    def source_weights(self) -> dict:
+        """The current weight of each source by name."""
+        return dict(zip(self.source_names, [float(w) for w in self.weights[1:]]))
+
+    def _compute_weights(self) -> np.ndarray:
+        eta = self.options["eta"] if self.options["adaptive"] else 0.0
+        unnormalized = self._priors * np.exp(-eta * self.ranking_losses)
+        return unnormalized / unnormalized.sum()
+
+    # ------------------------------------------------------------------------------------------------------------
+    # selection
+    # ------------------------------------------------------------------------------------------------------------
+
+    def gains(self) -> np.ndarray:
+        """The gain of each candidate: the weighted improvement over the evaluated configurations on the sources."""
+        improvement = np.clip(self._efficiency - self._reference[:, None], 0.0, None)
+        gains = self.weights[1:] @ improvement
+        gains[self._selected] = 0.0
+        return gains
+
+    def next(self):
+        """Select the next configuration to evaluate on the target.
+
+        :returns: the configuration, or None if the portfolio phase has ended. In that case ``stop_reason`` is set.
+        :rtype: tuple or None
+        """
+        self.stop_reason = None
+        if len(self.candidates) == 0:
+            self.stop_reason = "no_candidates"
+            return None
+        if self.options["adaptive"] and self.null_weight > self.options["theta"]:
+            self.stop_reason = "null_source"
+            return None
+        gains = self.gains()
+        best = int(np.argmax(gains))
+        if gains[best] <= 1e-12:
+            # nothing adds to what has been evaluated: the sources are exhausted
+            if not self.options["restart"] or self._selected.all() or not self._reference.any():
+                self.stop_reason = "no_gain"
+                return None
+            # start a new portfolio on the configurations that have not been selected yet
+            self._reference[:] = 0.0
+            self.num_restarts += 1
+            return self.next()
+        return self.candidates[best]
+
+    def update(self, param_config, cost: float):
+        """Report the result of evaluating a configuration on the target.
+
+        :param param_config: the evaluated configuration.
+        :param cost: the cost on the target (lower is better, so the negated objective if it is maximized), or
+            inf (or anything not finite) if the configuration failed.
+        """
+        key = config_key(param_config)
+        if key not in self._index:
+            return  # not in any source, so it carries no information about the sources
+        index = self._index[key]
+        cost = float(cost) if cost is not None and math.isfinite(cost) else math.inf
+        tolerance = self.options["tolerance"]
+
+        # compare with every configuration evaluated before, for every source that contains both
+        for other_index, other_cost in self.evaluated:
+            if other_index == index:
+                continue
+            target_order = _order(cost, other_cost, tolerance)
+            for i in range(self.num_sources):
+                a, b = self._cost[i, index], self._cost[i, other_index]
+                if math.isnan(a) or math.isnan(b):
+                    continue
+                source_order = _order(a, b, tolerance)
+                if target_order == 0 or source_order == 0:
+                    self._loss_sum[i] += 0.5
+                elif target_order != source_order:
+                    self._loss_sum[i] += 1.0
+                self._num_pairs[i] += 1
+
+        self.evaluated.append((index, cost))
+        self._selected[index] = True
+        self._reference = np.maximum(self._reference, self._efficiency[:, index])
+        self.weights = self._compute_weights()
+
+    def static_portfolio(self, size: int = None) -> list:
+        """The portfolio for the prior weights, which does not depend on the target. Does not change the state."""
+        selected = np.zeros(len(self.candidates), dtype=bool)
+        reference = np.zeros(self.num_sources)
+        weights = self._priors[1:] / self._priors.sum()
+        portfolio = []
+        while size is None or len(portfolio) < size:
+            gains = weights @ np.clip(self._efficiency - reference[:, None], 0.0, None)
+            gains[selected] = 0.0
+            if len(gains) == 0:
+                break
+            best = int(np.argmax(gains))
+            if gains[best] <= 1e-12:
+                break
+            portfolio.append(self.candidates[best])
+            selected[best] = True
+            reference = np.maximum(reference, self._efficiency[:, best])
+        return portfolio
+
+
+def _default_max_evaluations(strategy, strategy_options) -> int:
+    """The size of the initial sample or population of the strategy, if it can be determined."""
+    strategy_defaults = getattr(strategy, "_options", None) or {}
+    for name in _initial_sample_size_options:
+        if name in strategy_options and isinstance(strategy_options[name], (int, np.integer)):
+            return int(strategy_options[name])
+    for name in _initial_sample_size_options:
+        try:
+            default = strategy_defaults[name][1]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if isinstance(default, (int, np.integer)) and not isinstance(default, bool):
+            return int(default)
+    return _fallback_max_evaluations
+
+
+def run_transfer_warm_start(searchspace: Searchspace, runner, tuning_options, strategy=None):
+    """Run the portfolio phase and prepare the hand-over to the optimization algorithm.
+
+    The configurations are evaluated with the runner and count towards the tuning budget. The evaluated
+    configurations are registered with the search space (``Searchspace.set_warm_start_configs``), so that the
+    strategy receives them where it would otherwise use a random initial sample or starting point.
+
+    :returns: the results of the evaluated configurations, and a dictionary with information on the portfolio phase.
+    :rtype: list(dict()), dict()
+    """
+    # imported here to avoid a circular import
+    from kernel_tuner.strategies.common import CostFunc
+
+    strategy_options = tuning_options.strategy_options
+    objectives = tuning_options.objective
+    higher_is_better = tuning_options.objective_higher_is_better
+    if isinstance(objectives, (list, tuple)):
+        if len(objectives) != 1:
+            raise ValueError("The transfer warm start supports a single objective only")
+        objective, higher_is_better = objectives[0], higher_is_better[0]
+    else:
+        objective = objectives
+
+    transfer = TransferWarmStart(
+        strategy_options["transfer_sources"],
+        searchspace,
+        objective,
+        higher_is_better,
+        strategy_options.get("transfer_options"),
+    )
+
+    max_evaluations = transfer.options["max_evaluations"]
+    if max_evaluations is None:
+        max_evaluations = _default_max_evaluations(strategy, strategy_options)
+    budget = tuning_options.budget
+    if budget.max_fevals is not None:
+        max_evaluations = min(max_evaluations, max(budget.max_fevals // 2, 1))
+
+    cost_func = CostFunc(searchspace, tuning_options, runner, snap=False, invalid_value=math.inf)
+    steps = []
+    stop_reason = "max_evaluations"
+    try:
+        while len(steps) < max_evaluations:
+            param_config = transfer.next()
+            if param_config is None:
+                stop_reason = transfer.stop_reason
+                break
+            cost = cost_func(list(param_config), check_restrictions=False)
+            transfer.update(param_config, cost)
+            steps.append(
+                dict(
+                    config=param_config,
+                    cost=cost,
+                    null_weight=transfer.null_weight,
+                    source_weights=transfer.source_weights,
+                )
+            )
+    except util.StopCriterionReached as e:
+        stop_reason = "budget"
+        logging.debug("tuning budget exhausted during the transfer warm start: %s", e)
+
+    # hand-over: the valid evaluated configurations, best first
+    valid = sorted([s for s in steps if math.isfinite(s["cost"])], key=lambda s: s["cost"])
+    searchspace.set_warm_start_configs([s["config"] for s in valid])
+
+    info = dict(
+        sources=transfer.source_names,
+        num_candidates=len(transfer.candidates),
+        max_evaluations=max_evaluations,
+        num_evaluations=len(steps),
+        stop_reason=stop_reason,
+        steps=steps,
+        source_weights=transfer.source_weights,
+        null_weight=transfer.null_weight,
+        ranking_losses=dict(zip(transfer.source_names, [float(v) for v in transfer.ranking_losses[1:]])),
+        options=transfer.options,
+    )
+    if tuning_options.get("verbose"):
+        print(
+            f"Transfer warm start: evaluated {len(steps)} configurations selected from {transfer.num_sources} "
+            f"sources (stopped because of: {stop_reason}), source weights: {transfer.source_weights}"
+        )
+    return cost_func.results, info

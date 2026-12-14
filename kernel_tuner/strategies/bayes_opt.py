@@ -544,14 +544,23 @@ class BayesianOptimization:
         """Draws an initial sample using random sampling."""
         if self.num_initial_samples <= 0:
             raise ValueError("At least one initial sample is required")
+        # start with all warm start configurations, if any (see kernel_tuner.transfer)
+        warm_start_indices = [
+            self.__searchspace_obj.get_param_config_index(param_config)
+            for param_config in self.__searchspace_obj.get_warm_start_configs()
+        ]
+        warm_start_samples = [(self.searchspace[index], index) for index in warm_start_indices]
+        num_remaining_samples = self.num_initial_samples - len(warm_start_samples)
         if self.sampling_method == "lhs":
-            samples = self.draw_latin_hypercube_samples(self.num_initial_samples)
+            samples = self.draw_latin_hypercube_samples(num_remaining_samples) if num_remaining_samples > 0 else list()
+            samples = [(params, index) for params, index in samples if index not in warm_start_indices]
         elif self.sampling_method == "random":
             samples = list()
         else:
             raise ValueError(
                 "Sampling method must be one of {}, is {}".format(self.supported_sampling_methods, self.sampling_method)
             )
+        samples = warm_start_samples + samples
         # collect the samples
         collected_samples = 0
         for params, index in samples:
