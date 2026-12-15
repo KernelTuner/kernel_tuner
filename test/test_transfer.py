@@ -605,6 +605,44 @@ def test_transfer_sources_as_cache_files(vector_add, tmp_path):
         assert env["transfer_warm_start"]["sources"] == ["other_gpu.json"]
 
 
+def test_sources_relative_to_cache_file(vector_add, tmp_path):
+    """One set of sources for a folder of cache files of the same kernel, where each in turn is the target."""
+    with open(cache_filename) as f:
+        contents = json.load(f)
+    names = ["gpu_a", "gpu_b", "gpu_c"]
+    for i, name in enumerate(names):
+        session = json.loads(json.dumps(contents))
+        session["device_name"] = name
+        for entry in session["cache"].values():
+            # every GPU has its own best block size
+            entry["time"] = 0.001 if entry["block_size_x"] == 256 + 64 * i else entry["time"]
+        with open(tmp_path / f"{name}.json", "w") as f:
+            json.dump(session, f)
+        with gzip.open(tmp_path / f"{name}.json.gz", "wt") as f:
+            json.dump(session, f)
+
+    for sources in [["{cache_dir}/" + f"{name}.json" for name in names], "{cache_dir}/gpu_*.json", "{cache_dir}/*.json.gz"]:
+        for name in names:
+            options = dict(max_fevals=6, transfer_sources=sources, transfer_options=dict(adaptive=False))
+            results, env = tune(vector_add, "simulated_annealing", options, cache=tmp_path / f"{name}.json")
+            info = env["transfer_warm_start"]
+            # the target itself is never a source, also not in compressed form
+            assert len(info["sources"]) == 2
+            assert not any(source.startswith(name) for source in info["sources"])
+            # so the best configurations of the two other GPUs are evaluated, not necessarily that of the target
+            own_best = 256 + 64 * names.index(name)
+            portfolio = [r["block_size_x"] for r in results[: info["num_evaluations"]]]
+            assert set(portfolio) == {256 + 64 * i for i in range(3)} - {own_best}
+
+    # if the session itself is the only source, tuning continues without transfer
+    with pytest.warns(UserWarning, match="No transfer sources"):
+        results, env = tune(
+            vector_add, "simulated_annealing", dict(max_fevals=6, transfer_sources="{cache_dir}/gpu_a.json*"), cache=tmp_path / "gpu_a.json"
+        )
+    assert env["transfer_warm_start"]["stop_reason"] == "no_sources"
+    assert len(results) > 0
+
+
 def test_unrelated_sources_end_portfolio_phase(vector_add):
     cache = target_cache()
     worst = max(entry["time"] for entry in cache.values())

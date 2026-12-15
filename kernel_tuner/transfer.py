@@ -21,8 +21,18 @@ and works with every strategy:
                 strategy_options=dict(max_fevals=200, transfer_sources=["cache_A100.json", "cache_A6000.json"]))
 
 Optionally, ``transfer_options`` can be passed in the ``strategy_options`` as well, see ``default_transfer_options``.
+
+Sources that are given as paths may contain wildcards (``*``) and the placeholder ``{cache_dir}``, which stands for the
+folder of the cache file of the current session. A session is never its own source: if the cache file of the current
+session is among the sources, it is left out. This makes it possible to use the same ``transfer_sources`` for a
+collection of cache files of the same kernel, where each in turn is the target (e.g. when simulating):
+
+.. code-block:: python
+
+    strategy_options=dict(transfer_sources=["{cache_dir}/A100.json", "{cache_dir}/A4000.json"])
 """
 
+import glob
 import logging
 import math
 from pathlib import Path
@@ -164,6 +174,47 @@ def load_source(source, param_names: list, objective: str) -> dict:
     return values
 
 
+def _cache_identity(path) -> str:
+    """A cache file and its compressed version are the same tuning session."""
+    path = str(Path(path).resolve())
+    for extension in (".gz", ".json"):
+        if path.endswith(extension):
+            path = path[: -len(extension)]
+    return path
+
+
+def resolve_sources(sources, cachefile=None) -> list:
+    """Resolve the transfer sources to a list: expands placeholders and wildcards, and leaves out the current session.
+
+    :param sources: a source or list of sources, see ``load_source``. Paths may contain wildcards and ``{cache_dir}``.
+    :param cachefile: the path to the cache file of the current session, if any.
+
+    :returns: the list of sources, where paths are strings.
+    :rtype: list
+    """
+    if isinstance(sources, (str, Path, dict)):
+        sources = [sources]  # a single source
+    own_identity = _cache_identity(cachefile) if cachefile else None
+    resolved = []
+    for source in sources:
+        if not isinstance(source, (str, Path)):
+            resolved.append(source)
+            continue
+        path = str(source)
+        if "{cache_dir}" in path:
+            if not cachefile:
+                raise ValueError("Transfer sources with {cache_dir} require the tuning session to have a cache file")
+            path = path.replace("{cache_dir}", str(Path(cachefile).resolve().parent))
+        paths = sorted(glob.glob(path)) if glob.has_magic(path) else [path]
+        for path in paths:
+            if own_identity is not None and _cache_identity(path) == own_identity:
+                logging.info("transfer source %s is the cache file of the current session and is left out", path)
+                continue
+            if path not in resolved:
+                resolved.append(path)
+    return resolved
+
+
 def efficiencies(values: np.ndarray, higher_is_better: bool = False) -> np.ndarray:
     """Normalize objective values to the efficiency in [0, 1]: the fraction of the best value that is achieved.
 
@@ -221,9 +272,7 @@ class TransferWarmStart:
         self.objective = objective
         self.higher_is_better = bool(higher_is_better)
 
-        if isinstance(sources, (str, Path, dict)):
-            sources = [sources]  # a single source
-        sources = list(sources)
+        sources = resolve_sources(sources)
         self.source_names = [
             Path(str(s)).name if isinstance(s, (str, Path)) else f"source_{i}" for i, s in enumerate(sources)
         ]
@@ -439,8 +488,17 @@ def run_transfer_warm_start(searchspace: Searchspace, runner, tuning_options, st
     else:
         objective = objectives
 
+    try:
+        cachefile = tuning_options.cachefile
+    except (KeyError, AttributeError):
+        cachefile = None
+    sources = resolve_sources(strategy_options["transfer_sources"], cachefile)
+    if len(sources) == 0:
+        warn("No transfer sources other than the current session itself, continuing without transfer warm start")
+        return [], dict(sources=[], num_evaluations=0, stop_reason="no_sources", steps=[])
+
     transfer = TransferWarmStart(
-        strategy_options["transfer_sources"],
+        sources,
         searchspace,
         objective,
         higher_is_better,
