@@ -375,6 +375,79 @@ def test_restart():
 # --------------------------------------------------------------------------------------------------------------------
 
 
+def test_selection_alternatives():
+    searchspace = make_searchspace()
+    # three sources: two that prefer a small x and one that prefers a large x; y matters little
+    sources = [
+        make_source(searchspace, lambda x, y: x + 0.1 * y),
+        make_source(searchspace, lambda x, y: x + 0.2 * y),
+        make_source(searchspace, lambda x, y: 10 - x + 0.1 * y),
+    ]
+    target = make_source(searchspace, lambda x, y: x + 0.1 * y)
+
+    # top per source: the optimum of each source first, in the order of the sources, without duplicates
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(selection="top_per_source"))
+    evaluated = run_phase(transfer, target, max_evaluations=5)
+    assert evaluated[0] == (1, 1) and evaluated[1] == (6, 1)
+    assert len(set(evaluated)) == 5
+
+    # nearest source: by position, by name, and by default the most central source (not the deviating third one)
+    options = dict(selection="nearest_source", nearest_source=2)
+    transfer = TransferWarmStart(sources, searchspace, "time", options=options)
+    assert run_phase(transfer, target, max_evaluations=3) == [(6, 1), (6, 2), (6, 3)]
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(selection="nearest_source"))
+    assert transfer.nearest_source in (0, 1)
+    assert run_phase(transfer, target, max_evaluations=2)[0] == (1, 1)
+    transfer = TransferWarmStart(
+        sources, searchspace, "time", options=dict(selection="nearest_source", nearest_source="source_1")
+    )
+    assert transfer.nearest_source == 1
+    for invalid in (5, "nothing", 1.5):
+        with pytest.raises(ValueError):
+            options = dict(selection="nearest_source", nearest_source=invalid)
+            TransferWarmStart(sources, searchspace, "time", options=options)
+
+    # most portable: maximizes the harmonic mean of the efficiency, and skips what failed on any source
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(selection="most_portable"))
+    first = run_phase(transfer, target, max_evaluations=1)[0]
+    eff = transfer._efficiency
+    harmonic = len(sources) / np.sum(1.0 / eff, axis=0)
+    assert transfer.candidates[int(np.argmax(harmonic))] == first
+    failing = dict(sources[0])
+    failing[config_key(first)] = None
+    transfer = TransferWarmStart([failing] + sources[1:], searchspace, "time", options=dict(selection="most_portable"))
+    assert first not in run_phase(transfer, target)
+
+    # random: does not use the sources, never repeats, and ends when the search space is exhausted
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(selection="random"))
+    evaluated = run_phase(transfer, target)
+    assert len(evaluated) == len(set(evaluated)) == searchspace.size
+    assert transfer.stop_reason == "exhausted"
+
+    with pytest.raises(ValueError):
+        TransferWarmStart(sources, searchspace, "time", options=dict(selection="unknown"))
+
+
+@pytest.mark.parametrize("selection", ["random", "nearest_source", "most_portable", "top_per_source"])
+def test_selection_alternatives_when_tuning(vector_add, selection):
+    sources = make_sources()
+    results, env = tune(
+        vector_add,
+        "genetic_algorithm",
+        dict(
+            max_fevals=12,
+            popsize=6,
+            transfer_sources=sources,
+            transfer_options=dict(selection=selection, max_evaluations=4),
+        ),
+    )
+    info = env["transfer_warm_start"]
+    assert info["selection"] == selection
+    assert info["num_evaluations"] == 4 and info["stop_reason"] == "max_evaluations"
+    assert ("nearest_source" in info) == (selection == "nearest_source")
+    assert len(results) >= 4
+
+
 def test_searchspace_warm_start_configs():
     searchspace = make_searchspace()
     assert searchspace.get_warm_start_best() is None

@@ -69,7 +69,23 @@ default_transfer_options = dict(
         "remaining configurations instead of ending the portfolio phase",
         False,
     ),
+    selection=(
+        "how the configurations of the portfolio phase are selected. 'portfolio' (default) is the transfer warm "
+        "start. The others are simple alternatives without re-weighting, intended for comparison: 'random' "
+        "(random configurations, the sources are not used), 'nearest_source' (the best configurations of one "
+        "source, see nearest_source), 'most_portable' (the configurations with the highest harmonic mean of the "
+        "efficiency over the sources), and 'top_per_source' (the best configuration of each source, then the "
+        "second best of each source, and so on)",
+        "portfolio",
+    ),
+    nearest_source=(
+        "the source used by selection='nearest_source': its position in transfer_sources, or (part of) its file "
+        "name. If None, the source with the highest mean rank correlation to the other sources is used",
+        None,
+    ),
 )
+
+_selections = ("portfolio", "random", "nearest_source", "most_portable", "top_per_source")
 
 # names of strategy options that set the size of the initial sample or population, used for the default max_evaluations
 _initial_sample_size_options = ("popsize", "pop_size", "num_particles", "pack_size", "num_initial", "B")
@@ -331,6 +347,17 @@ class TransferWarmStart:
         self.stop_reason = None
         self.weights = self._compute_weights()
 
+        # alternatives to the portfolio that evaluate a fixed order of configurations
+        self.selection = self.options["selection"]
+        if self.selection not in _selections:
+            raise ValueError(f"transfer_options: selection must be one of {_selections}, not '{self.selection}'")
+        self._searchspace = searchspace
+        self._random_selected = set()
+        self.nearest_source = None
+        self._fixed_order = None
+        if self.selection in ("nearest_source", "most_portable", "top_per_source"):
+            self._fixed_order = self._compute_fixed_order()
+
     # ------------------------------------------------------------------------------------------------------------
     # relevance of the sources
     # ------------------------------------------------------------------------------------------------------------
@@ -361,6 +388,80 @@ class TransferWarmStart:
     # selection
     # ------------------------------------------------------------------------------------------------------------
 
+    def _find_nearest_source(self) -> int:
+        """The index of the source for selection='nearest_source'."""
+        choice = self.options["nearest_source"]
+        if isinstance(choice, (int, np.integer)) and not isinstance(choice, bool):
+            if not 0 <= choice < self.num_sources:
+                raise ValueError(f"transfer_options: nearest_source {choice} is not a position in transfer_sources")
+            return int(choice)
+        if isinstance(choice, str):
+            matches = [i for i, name in enumerate(self.source_names) if choice in name]
+            if len(matches) != 1:
+                raise ValueError(f"transfer_options: nearest_source '{choice}' matches {len(matches)} sources")
+            return matches[0]
+        if choice is not None:
+            raise ValueError("transfer_options: nearest_source must be a position, a name or None")
+        if self.num_sources == 1:
+            return 0
+        # the most central source: highest mean rank correlation with the other sources
+        from scipy.stats import spearmanr
+
+        means = np.zeros(self.num_sources)
+        for i in range(self.num_sources):
+            correlations = []
+            for other in range(self.num_sources):
+                both = np.isfinite(self._cost[i]) & np.isfinite(self._cost[other])
+                if other == i or both.sum() < 3:
+                    continue
+                rho = spearmanr(self._cost[i, both], self._cost[other, both]).statistic
+                correlations.append(0.0 if np.isnan(rho) else rho)
+            means[i] = np.mean(correlations) if correlations else -1.0
+        return int(np.argmax(means))
+
+    def _compute_fixed_order(self) -> list:
+        """The candidate indices in the order in which a selection other than the portfolio evaluates them."""
+        if len(self.candidates) == 0:
+            return []
+        # per source: the candidates from best to worst (stable, so ties are in the order of the search space)
+        ranked = [np.argsort(-self._efficiency[i], kind="stable") for i in range(self.num_sources)]
+        if self.selection == "nearest_source":
+            self.nearest_source = self._find_nearest_source()
+            order = ranked[self.nearest_source]
+            return [int(j) for j in order if self._efficiency[self.nearest_source, j] > 0]
+        if self.selection == "most_portable":
+            # harmonic mean of the efficiency over the sources (zero if a configuration fails on any source)
+            eff = self._efficiency
+            harmonic = self.num_sources / np.sum(1.0 / np.maximum(eff, 1e-300), axis=0)
+            portable = np.where((eff > 0).all(axis=0), harmonic, 0.0)
+            order = np.argsort(-portable, kind="stable")
+            return [int(j) for j in order if portable[j] > 0]
+        # top_per_source: round-robin over the sources
+        order, seen = [], set()
+        for rank in range(len(self.candidates)):
+            for i in range(self.num_sources):
+                j = int(ranked[i][rank])
+                if j not in seen and self._efficiency[i, j] > 0:
+                    seen.add(j)
+                    order.append(j)
+        return order
+
+    def _next_fixed(self):
+        """The next configuration for a selection other than the portfolio."""
+        if self.selection == "random":
+            size = self._searchspace.size
+            while len(self._random_selected) < size:
+                config = tuple(self._searchspace.get_random_sample(1)[0])
+                if config not in self._random_selected:
+                    return config
+            self.stop_reason = "exhausted"
+            return None
+        for j in self._fixed_order:
+            if not self._selected[j]:
+                return self.candidates[j]
+        self.stop_reason = "exhausted"
+        return None
+
     def gains(self) -> np.ndarray:
         """The gain of each candidate: the weighted improvement over the evaluated configurations on the sources."""
         improvement = np.clip(self._efficiency - self._reference[:, None], 0.0, None)
@@ -375,9 +476,13 @@ class TransferWarmStart:
         :rtype: tuple or None
         """
         self.stop_reason = None
+        if self.selection == "random":
+            return self._next_fixed()
         if len(self.candidates) == 0:
             self.stop_reason = "no_candidates"
             return None
+        if self.selection != "portfolio":
+            return self._next_fixed()
         if self.options["adaptive"] and self.null_weight > self.options["theta"]:
             self.stop_reason = "null_source"
             return None
@@ -401,6 +506,7 @@ class TransferWarmStart:
         :param cost: the cost on the target (lower is better, so the negated objective if it is maximized), or
             inf (or anything not finite) if the configuration failed.
         """
+        self._random_selected.add(tuple(param_config))
         key = config_key(param_config)
         if key not in self._index:
             return  # not in any source, so it carries no information about the sources
@@ -550,7 +656,10 @@ def run_transfer_warm_start(searchspace: Searchspace, runner, tuning_options, st
         null_weight=transfer.null_weight,
         ranking_losses=dict(zip(transfer.source_names, [float(v) for v in transfer.ranking_losses[1:]])),
         options=transfer.options,
+        selection=transfer.selection,
     )
+    if transfer.nearest_source is not None:
+        info["nearest_source"] = transfer.source_names[transfer.nearest_source]
     if tuning_options.get("verbose"):
         print(
             f"Transfer warm start: evaluated {len(steps)} configurations selected from {transfer.num_sources} "
