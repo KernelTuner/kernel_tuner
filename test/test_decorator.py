@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import warnings
 
 import pytest
 
@@ -436,7 +437,10 @@ def test_autotune_call_function_and_objective():
     c = torch.zeros_like(a)
 
     module.launches.clear()
-    kernel(c, a, 4096)
+    with warnings.catch_warnings():
+        # Kernel Tuner does not warn that no tunable parameter sets the thread block dimensions
+        warnings.filterwarnings("error", category=UserWarning, module=r"kernel_tuner\.")
+        kernel(c, a, 4096)
     torch.cuda.synchronize()
     assert list(kernel.best_configs.values()) == [{"factor": 3.0}]
     assert torch.allclose(c, 3 * a)

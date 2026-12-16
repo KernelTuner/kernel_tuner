@@ -717,8 +717,10 @@ def tune_kernel(
     # check for forbidden names in tune parameters
     util.check_tune_params_list(tune_params, observers, simulation_mode=simulation_mode)
 
-    # check whether block_size_names are used
-    block_size_names = util.check_block_size_params_names_list(block_size_names, tune_params)
+    # check whether block_size_names are used, many Python DSLs do not use thread block dimensions
+    block_size_names = util.check_block_size_params_names_list(
+        block_size_names, tune_params, warn_if_unused=kernelsource.lang != Language.GENERIC_PYTHON
+    )
 
     # ensure there is always at least three names
     util.append_default_block_size_names(block_size_names)

@@ -552,6 +552,10 @@ def test_check_block_size_params_names_list():
         UserWarning,
     )
 
+    # no warning when the kernel does not need tunable parameters that set the thread block dimensions
+    tune_params = dict(zip(["block_size_a", "block_size_b", "many_other_things"], [1, 2, 3]))
+    test_warnings(check_block_size_params_names_list, [None, tune_params, False], 0, None)
+
     # check that no error is raised when any of the default block size names is being used
     block_size_names = None
     tune_params = dict(zip(["block_size_x", "several_other_things"], [[1, 2, 3, 4], [2, 4]]))

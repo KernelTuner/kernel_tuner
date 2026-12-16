@@ -401,7 +401,12 @@ def append_default_block_size_names(block_size_names):
             block_size_names.append(name)
 
 
-def check_block_size_params_names_list(block_size_names, tune_params):
+def check_block_size_params_names_list(block_size_names, tune_params, warn_if_unused=True):
+    """Check the names of the tunable parameters that set the thread block dimensions, and return these names.
+
+    Warns when block size names are not tunable parameters, and, if warn_if_unused, when no tunable parameter sets
+    the thread block dimensions. Returns the block size names, the default names in the case used by tune_params.
+    """
     if block_size_names is not None:
         for name in block_size_names:
             if name not in tune_params.keys():
@@ -410,10 +415,11 @@ def check_block_size_params_names_list(block_size_names, tune_params):
                 )
     else:  # if default block size names are used
         if not any([k.lower() in default_block_size_names for k in tune_params.keys()]):
-            warnings.warn(
-                "None of the tunable parameters specify thread block dimensions!",
-                UserWarning,
-            )
+            if warn_if_unused:
+                warnings.warn(
+                    "None of the tunable parameters specify thread block dimensions!",
+                    UserWarning,
+                )
         else:
             # check for alternative case spelling of defaults such as BLOCK_SIZE_X or block_Size_X etc
             result = []
