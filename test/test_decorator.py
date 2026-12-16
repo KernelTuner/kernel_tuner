@@ -122,36 +122,93 @@ def test_autotune_is_top_level():
     assert "autotune" in kernel_tuner.__all__
 
 
+def _plain_kernel(a):
+    return a * x  # noqa: F821, x is a tunable parameter
+
+
 def _grid_of_meta(meta):
     return (meta["n"] // meta["block_size_x"],)
 
 
-def test_tuning_call_function(monkeypatch):
+def _recording_call_function(kernel_function, args, kwargs, grid, threads, params, launch=None):
+    _launches.append((kernel_function, args, kwargs, grid, threads, launch))
+
+
+_launches = []
+
+
+def test_tuning_call_function():
     """The tuning call function launches kernels like the user, ignoring the launch dimensions of Kernel Tuner."""
     import pickle
 
-    from kernel_tuner import decorator
-    from kernel_tuner.util import normalize_call_function
-
-    launches = []
-
-    def recording_launch(kernel, args, kwargs, grid, threads, launch, params, state):
-        launches.append((kernel, args, kwargs, grid, threads))
-
-    monkeypatch.setitem(decorator._LAUNCH_FUNCTIONS, "triton", recording_launch)
-    call_function = _TuningCallFunction("triton", ["c", "a", "b", "n"], None, (128, 1, 1), _Launch(_grid_of_meta), {})
-
-    # Kernel Tuner passes params only to call functions with arguments named grid, threads, and params
-    assert normalize_call_function(call_function) is call_function
+    _launches.clear()
+    spec = _Launch(_grid_of_meta, options={"sharedmem": 64})
+    call_function = _TuningCallFunction(_recording_call_function, ["c", "a", "b", "n"], None, (128, 1, 1), spec, {})
 
     params = {"block_size_x": 256}
     call_function("kernel", [1, 2, 3, 4096], {"block_size_x": 256}, (1, 1, 1), (1, 1, 1), params)
-    assert launches == [("kernel", [1, 2, 3, 4096], {"block_size_x": 256}, (16,), (128, 1, 1))]
+    assert _launches == [("kernel", [1, 2, 3, 4096], {"block_size_x": 256}, (16,), (128, 1, 1), {"sharedmem": 64})]
 
     # the call function can be sent to worker processes when its launch dimensions can be pickled
     copy = pickle.loads(pickle.dumps(call_function))
     copy("kernel", [1, 2, 3, 2048], {}, (1, 1, 1), (1, 1, 1), params)
-    assert launches[-1][3] == (8,)
+    assert _launches[-1][3] == (8,)
+
+
+def test_autotune_objective():
+    """The objective that selects the best configuration is taken from the options of tune_kernel."""
+    def decorate(**options):
+        return autotune({"x": [1]}, call_function=_recording_call_function, **options)(_plain_kernel)
+
+    assert decorate().objective == "time"
+    kernel = decorate(objective="GFLOP/s")
+    assert (kernel.objective, kernel.objective_higher_is_better) == ("GFLOP/s", True)
+    kernel = decorate(objectives={"score": False})
+    assert (kernel.objective, kernel.objective_higher_is_better) == ("score", False)
+
+    # objective_higher_is_better is needed for unknown objectives, and only one objective can select the best
+    with pytest.raises(ValueError):
+        autotune({"x": [1]}, objective="score")
+    with pytest.raises(ValueError):
+        autotune({"x": [1]}, objectives={"time": False, "energy": False})
+
+
+@skip_if_no_warp
+def test_warp_tunable_dim_takes_precedence(monkeypatch):
+    """A tunable parameter dim sets the launch dimensions of Warp kernels, also over the dim of the user's launch."""
+    import warp as wp
+
+    from kernel_tuner.utils.call_functions import call_warp
+
+    launches = []
+    monkeypatch.setattr(wp, "init", lambda: None)
+    monkeypatch.setattr(wp, "launch", lambda kernel, dim, inputs, **options: launches.append((dim, options)))
+
+    # the user's launch (launch is not None): the grid is the dim of wp.launch, unless dim is a tunable parameter
+    call_warp("kernel", [], {}, 1000, None, {}, launch={})
+    call_warp("kernel", [], {}, 1000, None, {"dim": 64, "block_dim": 32}, launch={})
+    # tune_kernel (launch is None): the total number of threads, unless dim is a tunable parameter
+    call_warp("kernel", [], {}, (4, 1, 1), (256, 1, 1), {})
+    call_warp("kernel", [], {}, (4, 1, 1), (256, 1, 1), {"dim": 64})
+    assert launches == [
+        (1000, {}),
+        (64, {"block_dim": 32}),
+        ([1024], {"block_dim": 256}),
+        (64, {"block_dim": 256}),
+    ]
+
+
+def test_autotune_rejects_cache():
+    """Cache files would reuse the results of one tuning key for all others, wisdom files store results per key."""
+    with pytest.raises(ValueError, match="wisdom"):
+        autotune({"x": [1]}, cache="results.json")
+
+
+def test_autotune_needs_call_function_for_unknown_dsls():
+    with pytest.raises(ValueError, match="call_function"):
+        autotune({"x": [1]})(_plain_kernel)
+    kernel = autotune({"x": [1]}, call_function=_recording_call_function)(_plain_kernel)
+    assert kernel.dsl is None
 
 
 def test_autotune_needs_tune_params_or_configs():
@@ -190,10 +247,18 @@ def test_wisdom_files(tmp_path):
     assert len(records) == 2
     assert wisdom.best_wisdom_config(records, key, "GPU A", params) == {"block_size_x": 128, "num_warps": 4}
 
+    # records are selected by the objective, records without the objective are not used
+    scores = [dict(results[0], score=3.0), dict(results[1], score=5.0)]
+    wisdom.write_wisdom(filename, "vector_add", params, key, "GPU C", scores, objective="score")
+    records = wisdom.read_wisdom(filename, params)
+    assert wisdom.best_wisdom_config(records, key, "GPU C", params, "score", True) == {"block_size_x": 256, "num_warps": 4}
+    assert wisdom.best_wisdom_config(records, key, "GPU C", params, "score") == {"block_size_x": 128, "num_warps": 4}
+    assert wisdom.best_wisdom_config(records, key, "GPU A", params, "score", True) is None
+
     # a file of a kernel with other tunable parameters is neither used nor overwritten
     assert wisdom.read_wisdom(filename, ["block_size_x"]) == []
     wisdom.write_wisdom(filename, "vector_add", ["block_size_x"], key, "GPU A", [{"block_size_x": 64, "time": 1.0}])
-    assert len(wisdom.read_wisdom(filename, params)) == 2
+    assert len(wisdom.read_wisdom(filename, params)) == 4
 
 
 @pytest.mark.parametrize(
@@ -358,3 +423,27 @@ def test_autotune_keyword_arguments():
     kernel[lambda meta: (triton.cdiv(meta["n"], meta["block_size_x"]),)](c, a, b_ptr=b, n=5000)
     torch.cuda.synchronize()
     assert torch.allclose(c, a + b)
+
+
+@skip_if_no_torch
+def test_autotune_call_function_and_objective():
+    """Kernels without a supported DSL are launched by the call function, the objective selects the best."""
+    import torch
+
+    module = kernel_module("torch")
+    kernel = autotune(**module.AUTOTUNE)(module.scale.kernel)
+    a = torch.randn(4096, device="cuda")
+    c = torch.zeros_like(a)
+
+    module.launches.clear()
+    kernel(c, a, 4096)
+    torch.cuda.synchronize()
+    assert list(kernel.best_configs.values()) == [{"factor": 3.0}]
+    assert torch.allclose(c, 3 * a)
+    # the call function launches the kernel while tuning and the best configuration, with the user's launch
+    assert len(module.launches) > 3
+    assert all(launch == (None, None, {}) for launch in module.launches)
+
+    kernel[(16,)](c, a, 4096)
+    assert module.launches[-1] == ((16,), None, {})
+    assert len(kernel.tuning_results) == 1

@@ -1178,45 +1178,48 @@ def normalize_verify_function(v):
 
 
 class _NormalizedCallFunction:
-    """Call function that accepts grid, threads and params, and passes only the ones the user function takes.
+    """Call function that accepts grid, threads, params and launch, and passes only the ones the user function takes.
 
     This is a class instead of a closure, so that it can be pickled to compile kernels in worker processes.
     """
 
-    def __init__(self, function, optional_args):
+    def __init__(self, function, optional_args, takes_launch=False):
         self.function = function
         self.optional_args = optional_args
+        self.takes_launch = takes_launch
 
-    def __call__(self, kernel_function, args, kwargs, grid, threads, params):
+    def __call__(self, kernel_function, args, kwargs, grid, threads, params, launch=None):
         optional = {"grid": grid, "threads": threads, "params": params}
-        return self.function(kernel_function, args, kwargs, *(optional[name] for name in self.optional_args))
+        launch_kwargs = {"launch": launch} if self.takes_launch else {}
+        return self.function(
+            kernel_function, args, kwargs, *(optional[name] for name in self.optional_args), **launch_kwargs
+        )
 
 
 def normalize_call_function(v):
     """Normalize a user-specified call function for language Generic Python.
 
-    The user-specified function has three required positional arguments (kernel_function, 
-    args, kwargs), and three optional keyword arguments: grid, threads and params. The
-    optional keyword arguments should appear in that order. We normalize the function
-    so that it always accepts grid, threads and params.
+    The user-specified function has three required positional arguments (kernel_function,
+    args, kwargs), and three optional arguments: grid, threads and params. The optional
+    arguments should appear in that order. The function can also take the argument launch,
+    which should default to None, see :mod:`kernel_tuner.utils.call_functions`. We normalize
+    the function so that it always accepts grid, threads, params, and launch.
 
     Undefined behaviour if the passed function does not match the required signatures.
     """
-    def has_kw_argument(func, name):
-        sig = signature(func)
-        return name in sig.parameters
-    
     if v is None or isinstance(v, _NormalizedCallFunction):
         return v
 
-    if has_kw_argument(v, "grid"):
-        if has_kw_argument(v, "threads"):
-            if has_kw_argument(v, "params"):
-                return v
-            return _NormalizedCallFunction(v, ("grid", "threads"))
-        return _NormalizedCallFunction(v, ("grid",))
-    return _NormalizedCallFunction(v, ())
-
+    parameters = signature(v).parameters
+    optional_args = []
+    for name in ("grid", "threads", "params"):
+        if name not in parameters:
+            break
+        optional_args.append(name)
+    takes_launch = "launch" in parameters
+    if len(optional_args) == 3 and takes_launch:
+        return v
+    return _NormalizedCallFunction(v, tuple(optional_args), takes_launch)
 
 
 def parse_restrictions(

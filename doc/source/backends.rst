@@ -117,7 +117,7 @@ function for that DSL from :mod:`kernel_tuner.utils.call_functions`:
   :header: DSL, Python package, Detected by, Default launch
   :widths: auto
 
-  Triton,             "triton",             "``@triton.jit``",               "``kernel[grid]``, ``num_warps`` and ``num_stages`` are taken from the tunable parameters"
+  Triton,             "triton",             "``@triton.jit``",               "``kernel[grid]``, ``num_warps``, ``num_stages``, ``num_ctas``, and ``maxnreg`` are taken from the tunable parameters"
   Numba,              "numba-cuda",         "``@numba.cuda.jit``",           "``kernel[grid, threads]``"
   CuPy,               "cupy",               "``@cupyx.jit.rawkernel``",      "``kernel(grid, threads, args)``"
   Warp,               "warp-lang",          "``@warp.kernel``",              "``wp.launch``, tunable parameters ``dim`` and ``block_dim`` set the launch dimensions"
@@ -142,6 +142,10 @@ configuration. For example:
 
     def call_function(kernel_function, args, kwargs, grid):
         kernel_function[grid](*args, **kwargs)
+
+A call function can also take the argument ``launch``, which should default to None. It is None when the kernel is
+launched by ``tune_kernel``. When the kernel is launched by the ``autotune`` decorator (see below), ``launch`` holds
+the options of the launch syntax of the DSL, such as a stream, see :mod:`kernel_tuner.utils.call_functions`.
 
 
 Tunable parameters
@@ -219,12 +223,19 @@ instead, these replace the launch dimensions of the launch.
   Triton,             "``kernel[grid](*args)``"
   Numba,              "``kernel[grid, block](*args)``"
   CuPy,               "``kernel[grid, block](*args)`` or ``kernel(grid, block, args)``"
-  Warp,               "``kernel[dim](*args)`` or ``kernel.launch(dim, inputs, ...)``, a tunable parameter ``block_dim`` sets the block size"
+  Warp,               "``kernel[dim](*args)`` or ``kernel.launch(dim, inputs, ...)``, tunable parameters ``dim`` and ``block_dim`` take precedence over the launch dimensions"
   Taichi,             "``kernel(*args)``"
   CuTe,               "``kernel(*args)``"
   Tilus,              "``Script()(*args)``, constructors with arguments are not supported"
   TileLang,           "``factory(*factory_args)(*args)``, the factory arguments are part of the tuning key"
   cuTile,             "``kernel[grid](*args)`` or ``kernel.launch(stream, grid, args)``"
+
+The kernel is launched with the same call functions as ``tune_kernel``, both while tuning and to launch the best
+configuration. Pass ``call_function`` to launch the kernel in another way, or to tune kernels in other DSLs, which
+are launched with ``kernel[grid](*args)`` or ``kernel(*args)``. The call function receives the grid and thread
+block dimensions of the launch or the decorator (None if there are none). Other options of ``tune_kernel``, such as
+``strategy`` or ``iterations``, can also be passed to the decorator, except ``cache``: use ``wisdom`` instead. The
+best configuration is the one with the best value of the ``objective``, the time by default.
 
 Outputs are not verified by default. To verify the outputs of every configuration, pass a ``reference`` function
 that receives the kernel arguments and returns the expected outputs, as a dictionary with the names of the output
@@ -232,5 +243,5 @@ arguments or a list with a value for every argument (None for inputs), and optio
 
 With ``wisdom``, the tuning results are stored in a directory with *wisdom files*, one per kernel, in the format of
 `Kernel Launcher <https://github.com/KernelTuner/kernel_launcher>`__. When a kernel is launched with a tuning key
-for which the wisdom file has results on the same GPU, the best stored configuration is used without tuning.
+for which the wisdom file has results on the same GPU for the same objective, the best stored configuration is used without tuning.
 Wisdom files can therefore also be produced ahead of time and shipped with an application.

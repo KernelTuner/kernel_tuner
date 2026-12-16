@@ -647,6 +647,24 @@ def test_normalize_call_function(func):
     assert v(kernel, (1,), {}, grid=1, threads=2, params=3) == 2
 
 
+def test_normalize_call_function_launch():
+    """The launch options are only passed to call functions that take them."""
+
+    def call_with_launch(kernel_function, args, kwargs, grid, launch=None):
+        return grid, launch
+
+    def call_with_all(kernel_function, args, kwargs, grid, threads, params, launch=None):
+        return launch
+
+    def call_without_launch(kernel_function, args, kwargs, grid, threads, params):
+        return params
+
+    assert normalize_call_function(call_with_launch)(None, (), {}, 1, 2, 3, launch={"stream": 0}) == (1, {"stream": 0})
+    assert normalize_call_function(call_with_launch)(None, (), {}, 1, 2, 3) == (1, None)
+    assert normalize_call_function(call_with_all) is call_with_all
+    assert normalize_call_function(call_without_launch)(None, (), {}, 1, 2, 3, launch={"stream": 0}) == 3
+
+
 def call_with_grid(kernel_function, args, kwargs, grid):
     return kernel_function(*args, grid)
 

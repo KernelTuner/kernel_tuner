@@ -3,8 +3,9 @@
 Kernel Launcher (https://github.com/KernelTuner/kernel_launcher) stores the tuning results of a kernel in a
 wisdom file named ``<key>.wisdom``. The file is in JSON Lines format: the first line is a header that lists the
 names of the tunable parameters, and every following line is a record with the values of the tunable parameters
-(``config``), the ``problem_size``, the objective (``time``), and the ``environment`` in which the configuration
-was benchmarked, which includes the name of the GPU (``device_name``).
+(``config``), the ``problem_size``, the objective named in the header (``time`` by default), and the
+``environment`` in which the configuration was benchmarked, which includes the name of the GPU (``device_name``).
+For other objectives than the time, the records also store the time.
 
 Kernel Launcher expects the problem size to be a list of integers. The tuning keys of the autotune decorator can
 also contain other values, such as data types, so each record also stores the complete tuning key in ``key``.
@@ -76,8 +77,12 @@ def read_wisdom(filename, tunable_parameters):
     return [json.loads(line) for line in lines[1:]]
 
 
-def best_wisdom_config(records, key, device_name, tunable_parameters):
-    """Return the configuration with the lowest time for the tuning key on the device, or None.
+def best_wisdom_config(records, key, device_name, tunable_parameters, objective=WISDOM_OBJECTIVE,
+                       objective_higher_is_better=False):
+    """Return the best configuration for the tuning key on the device, or None.
+
+    Only records that store the objective are used, the best configuration is the one with the lowest value of the
+    objective, or the highest if objective_higher_is_better.
 
     :returns: A dictionary with the values of the tunable parameters, or None if no record matches.
     :rtype: dict or None
@@ -86,15 +91,18 @@ def best_wisdom_config(records, key, device_name, tunable_parameters):
     matching = [
         record
         for record in records
-        if record.get("key") == key and record.get("environment", {}).get("device_name") == device_name
+        if record.get("key") == key
+        and record.get("environment", {}).get("device_name") == device_name
+        and objective in record
     ]
     if not matching:
         return None
-    best = min(matching, key=lambda record: record[WISDOM_OBJECTIVE])
+    select = max if objective_higher_is_better else min
+    best = select(matching, key=lambda record: record[objective])
     return dict(zip(tunable_parameters, best["config"]))
 
 
-def write_wisdom(filename, name, tunable_parameters, key, device_name, results):
+def write_wisdom(filename, name, tunable_parameters, key, device_name, results, objective=WISDOM_OBJECTIVE):
     """Store the tuning results for a tuning key in a wisdom file.
 
     Records for the same tuning key and device are replaced, other records are kept.
@@ -102,8 +110,12 @@ def write_wisdom(filename, name, tunable_parameters, key, device_name, results):
     :param name: The name of the kernel, stored as the key of the wisdom file.
     :type name: str
 
-    :param results: The valid results of tune_kernel, these contain the tunable parameters and the time.
+    :param results: The valid results of tune_kernel, these contain the tunable parameters, the time, and the
+        objective.
     :type results: list(dict)
+
+    :param objective: The objective that selects the best configuration, stored in the header and the records.
+    :type objective: str
     """
     directory = os.path.dirname(os.path.abspath(filename))
     os.makedirs(directory, exist_ok=True)
@@ -127,6 +139,7 @@ def write_wisdom(filename, name, tunable_parameters, key, device_name, results):
                 "config": [result[param] for param in tunable_parameters],
                 "problem_size": problem_size,
                 WISDOM_OBJECTIVE: result[WISDOM_OBJECTIVE],
+                objective: result[objective],
                 "environment": {"device_name": device_name},
                 "key": key,
             }
@@ -135,7 +148,7 @@ def write_wisdom(filename, name, tunable_parameters, key, device_name, results):
     header = {
         "tunable_parameters": list(tunable_parameters),
         "version": WISDOM_VERSION,
-        "objective": WISDOM_OBJECTIVE,
+        "objective": objective,
         "key": name,
     }
     lines = [json.dumps(header)] + [json.dumps(record, default=str) for record in records]
