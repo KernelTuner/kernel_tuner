@@ -69,6 +69,20 @@ default_transfer_options = dict(
         "remaining configurations instead of ending the portfolio phase",
         False,
     ),
+    reference_interval=(
+        "every this many evaluations of the portfolio phase, a random configuration is evaluated instead of one that "
+        "is selected from the sources (e.g. 3: every third evaluation). These random references show whether the "
+        "configurations selected from the sources are any better than random ones on the target: the more often a "
+        "random reference is the better of the two, the more weight the null source receives. The sources are also "
+        "re-weighted on how they rank the references. If None or 0, no references are evaluated and the null source "
+        "has a fixed ranking loss of 1/2",
+        None,
+    ),
+    reference_first=(
+        "the evaluation of the portfolio phase at which the first random reference is evaluated, counted from 1. "
+        "If None, equal to reference_interval",
+        None,
+    ),
     selection=(
         "how the configurations of the portfolio phase are selected. 'portfolio' (default) is the transfer warm "
         "start. The others are simple alternatives without re-weighting, intended for comparison: 'random' "
@@ -343,6 +357,21 @@ class TransferWarmStart:
         self._reference = np.zeros(self.num_sources)  # best efficiency of the evaluated configurations per source
         self._loss_sum = np.zeros(self.num_sources)
         self._num_pairs = np.zeros(self.num_sources)
+        # random references: the null source loses a pair when the selected configuration beats the random one
+        interval = self.options["reference_interval"]
+        if interval is not None and (isinstance(interval, bool) or int(interval) != interval or interval < 0):
+            raise ValueError("transfer_options: reference_interval must be a non-negative whole number or None")
+        self._reference_interval = int(interval) if interval else 0
+        if self._reference_interval == 1:
+            raise ValueError("transfer_options: reference_interval must be at least 2 (or None for no references)")
+        first = self.options["reference_first"]
+        if first is not None and (isinstance(first, bool) or int(first) != first or first < 2):
+            raise ValueError("transfer_options: reference_first must be a whole number of at least 2, or None")
+        self._reference_first = int(first) if first is not None else self._reference_interval
+        self._history = []  # (cost on the target, is a random reference) of every evaluation, in order
+        self._pending_reference = None
+        self._null_loss_sum = 0.0
+        self._null_num_pairs = 0
         self.num_restarts = 0
         self.stop_reason = None
         self.weights = self._compute_weights()
@@ -367,7 +396,8 @@ class TransferWarmStart:
         """The ranking loss of each source (index 0 is the null source), shrunk towards 1/2 by the pseudo-count."""
         n0 = self.options["pseudo_count"]
         losses = (0.5 * n0 + self._loss_sum) / (n0 + self._num_pairs)
-        return np.concatenate(([0.5], losses))
+        null_loss = (0.5 * n0 + self._null_loss_sum) / (n0 + self._null_num_pairs)
+        return np.concatenate(([null_loss], losses))
 
     @property
     def null_weight(self) -> float:
@@ -462,6 +492,17 @@ class TransferWarmStart:
         self.stop_reason = "exhausted"
         return None
 
+    def _next_reference(self):
+        """A random configuration that has not been evaluated yet, or None if there is none."""
+        size = self._searchspace.size
+        attempts = 0
+        while len(self._random_selected) < size and attempts < 1000:
+            config = tuple(self._searchspace.get_random_sample(1)[0])
+            if config not in self._random_selected:
+                return config
+            attempts += 1
+        return None
+
     def gains(self) -> np.ndarray:
         """The gain of each candidate: the weighted improvement over the evaluated configurations on the sources."""
         improvement = np.clip(self._efficiency - self._reference[:, None], 0.0, None)
@@ -483,6 +524,13 @@ class TransferWarmStart:
             return None
         if self.selection != "portfolio":
             return self._next_fixed()
+        self._pending_reference = None
+        position = len(self._history) + 1 - self._reference_first
+        if self._reference_interval and position >= 0 and position % self._reference_interval == 0:
+            reference = self._next_reference()
+            if reference is not None:
+                self._pending_reference = reference
+                return reference
         if self.options["adaptive"] and self.null_weight > self.options["theta"]:
             self.stop_reason = "null_source"
             return None
@@ -507,12 +555,26 @@ class TransferWarmStart:
             inf (or anything not finite) if the configuration failed.
         """
         self._random_selected.add(tuple(param_config))
-        key = config_key(param_config)
-        if key not in self._index:
-            return  # not in any source, so it carries no information about the sources
-        index = self._index[key]
         cost = float(cost) if cost is not None and math.isfinite(cost) else math.inf
         tolerance = self.options["tolerance"]
+
+        # the null source: compare with every evaluation of the other kind (selected from the sources or random)
+        is_reference = self._pending_reference is not None and tuple(param_config) == self._pending_reference
+        self._pending_reference = None
+        for other_cost, other_is_reference in self._history:
+            if other_is_reference == is_reference:
+                continue
+            selected_cost, reference_cost = (other_cost, cost) if is_reference else (cost, other_cost)
+            order = _order(selected_cost, reference_cost, tolerance)
+            self._null_loss_sum += 1.0 if order == -1 else (0.5 if order == 0 else 0.0)
+            self._null_num_pairs += 1
+        self._history.append((cost, is_reference))
+
+        key = config_key(param_config)
+        if key not in self._index:
+            self.weights = self._compute_weights()
+            return  # not in any source, so it carries no information about the sources
+        index = self._index[key]
 
         # compare with every configuration evaluated before, for every source that contains both
         for other_index, other_cost in self.evaluated:
@@ -635,6 +697,7 @@ def run_transfer_warm_start(searchspace: Searchspace, runner, tuning_options, st
                     cost=cost,
                     null_weight=transfer.null_weight,
                     source_weights=transfer.source_weights,
+                    reference=transfer._history[-1][1],
                 )
             )
     except util.StopCriterionReached as e:

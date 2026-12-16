@@ -842,7 +842,17 @@ def tune_kernel(
         transfer_results, transfer_info = run_transfer_warm_start(searchspace, runner, tuning_options, strategy)
 
     # call the strategy to execute the tuning process
-    results = strategy.tune(searchspace, runner, tuning_options)
+    if transfer_info is not None and transfer_info["stop_reason"] == "budget":
+        # the budget was exhausted during the transfer warm start, so nothing is left for the strategy
+        results = []
+    else:
+        try:
+            results = strategy.tune(searchspace, runner, tuning_options)
+        except util.StopCriterionReached:
+            # some strategies do not catch this for their first evaluation, which matters after a warm start
+            if not transfer_results:
+                raise
+            results = []
     if transfer_results:
         results = transfer_results + results
     env = runner.get_environment(tuning_options)

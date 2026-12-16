@@ -375,6 +375,71 @@ def test_restart():
 # --------------------------------------------------------------------------------------------------------------------
 
 
+def test_random_references():
+    searchspace = make_searchspace()
+    sources = [make_source(searchspace, lambda x, y: x + 0.1 * y), make_source(searchspace, lambda x, y: x + 0.2 * y)]
+    options = dict(reference_interval=2, theta=0.99, restart=True)
+
+    # related target: the selected configurations beat the random references, so the null source loses weight
+    transfer = TransferWarmStart(sources, searchspace, "time", options=options)
+    target = make_source(searchspace, lambda x, y: x + 0.1 * y)
+    first = transfer.next()
+    assert first == (1, 1)
+    transfer.update(first, target[config_key(first)])
+    assert transfer.ranking_losses[0] == 0.5
+    reference = transfer.next()
+    assert reference != first and transfer._pending_reference == reference
+    transfer.update(reference, target[config_key(reference)])
+    assert transfer._history == [(target[config_key(first)], False), (target[config_key(reference)], True)]
+    # one pair that the null source loses, shrunk by the pseudo-count of two
+    assert transfer.ranking_losses[0] == pytest.approx((1 + 1) / (2 + 1))
+    assert transfer.null_weight < 1 / 3
+    evaluated = run_phase(transfer, target, max_evaluations=6)
+    assert len(set(evaluated + [first, reference])) == 8
+    assert [is_reference for _, is_reference in transfer._history] == [False, True] * 4
+
+    # target on which what the sources consider best is worst: the references win and the null source takes over
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(reference_interval=2))
+    unrelated = make_source(searchspace, lambda x, y: 100 - x - 0.1 * y)
+    evaluated = run_phase(transfer, unrelated)
+    assert transfer.stop_reason == "null_source"
+    assert len(evaluated) <= 6
+    assert transfer.ranking_losses[0] < 0.5 < transfer.ranking_losses[1]
+
+    # without references nothing changes, and invalid intervals are rejected
+    transfer = TransferWarmStart(sources, searchspace, "time")
+    run_phase(transfer, target)
+    assert transfer.ranking_losses[0] == 0.5 and not any(is_reference for _, is_reference in transfer._history)
+    for invalid in (1, -2, 2.5, True):
+        with pytest.raises(ValueError):
+            TransferWarmStart(sources, searchspace, "time", options=dict(reference_interval=invalid))
+
+    # the position of the first reference can be set separately
+    options = dict(reference_interval=3, reference_first=2, theta=0.99, restart=True)
+    transfer = TransferWarmStart(sources, searchspace, "time", options=options)
+    run_phase(transfer, target, max_evaluations=9)
+    assert [i + 1 for i, (_, is_reference) in enumerate(transfer._history) if is_reference] == [2, 5, 8]
+    for invalid in (1, 0, 2.5):
+        with pytest.raises(ValueError):
+            TransferWarmStart(sources, searchspace, "time", options=dict(reference_interval=3, reference_first=invalid))
+
+
+def test_random_references_when_tuning(vector_add):
+    results, env = tune(
+        vector_add,
+        "genetic_algorithm",
+        dict(
+            max_fevals=14,
+            popsize=6,
+            transfer_sources=make_sources(),
+            transfer_options=dict(reference_interval=3, max_evaluations=6, theta=0.99),
+        ),
+    )
+    info = env["transfer_warm_start"]
+    assert [step["reference"] for step in info["steps"]][:3] == [False, False, True]
+    assert sum(step["reference"] for step in info["steps"]) == len(info["steps"]) // 3
+
+
 def test_selection_alternatives():
     searchspace = make_searchspace()
     # three sources: two that prefer a small x and one that prefers a large x; y matters little
@@ -734,6 +799,23 @@ def test_unrelated_sources_end_portfolio_phase(vector_add):
     assert info["null_weight"] > 0.5
     # the strategy continues with the remaining budget
     assert len(unique_valid_keys(results, vector_add[-1])) > info["num_evaluations"]
+
+
+def test_budget_exhausted_during_warm_start(vector_add, monkeypatch):
+    # when the budget ends during or directly after the portfolio phase, some strategies raise on their first
+    # evaluation: the results of the portfolio phase must then still be returned
+    from kernel_tuner.strategies import simulated_annealing
+    from kernel_tuner.util import StopCriterionReached
+
+    def out_of_budget(searchspace, runner, tuning_options):
+        raise StopCriterionReached("time limit exceeded")
+
+    monkeypatch.setattr(simulated_annealing, "tune", out_of_budget)
+    results, env = tune(vector_add, "simulated_annealing", dict(max_fevals=10, transfer_sources=make_sources()))
+    assert len(results) == env["transfer_warm_start"]["num_evaluations"] > 0
+    # without a warm start the behaviour is unchanged
+    with pytest.raises(StopCriterionReached):
+        tune(vector_add, "simulated_annealing", dict(max_fevals=10))
 
 
 def test_invalid_use(vector_add):
