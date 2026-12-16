@@ -3,6 +3,7 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
+- Added the transfer warm start: any strategy can start from the results of earlier tuning sessions of the same kernel (e.g. on other GPUs) by passing `transfer_sources` in the `strategy_options`, see `kernel_tuner.transfer`
 
 ## [1.6.1] - 2026-12-09
 - Fix HIP device UUID handling for integrated GPUs in #427
