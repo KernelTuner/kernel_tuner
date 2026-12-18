@@ -33,6 +33,15 @@ simple_cache_filename = Path(__file__).parent / "test_cache_file.json"
 # --------------------------------------------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def no_references(monkeypatch):
+    """Selection and re-weighting are tested without the random references that are evaluated by default."""
+    import kernel_tuner.transfer as transfer_module
+
+    description, _ = transfer_module.default_transfer_options["reference_interval"]
+    monkeypatch.setitem(transfer_module.default_transfer_options, "reference_interval", (description, None))
+
+
 def make_searchspace(num_x=6, num_y=3):
     tune_params = {"x": list(range(1, num_x + 1)), "y": list(range(1, num_y + 1))}
     return Searchspace(tune_params, [], 1024)
@@ -146,7 +155,7 @@ def test_load_source_results_and_failures():
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def test_static_portfolio_covers_every_source():
+def test_static_portfolio_covers_every_source(no_references):
     searchspace = make_searchspace()
     # three sources with their optimum at different configurations
     sources = [
@@ -172,7 +181,7 @@ def test_static_portfolio_covers_every_source():
 
 
 @pytest.mark.parametrize("seed", range(5))
-def test_static_portfolio_approximation_guarantee(seed):
+def test_static_portfolio_approximation_guarantee(seed, no_references):
     rng = np.random.default_rng(seed)
     searchspace = make_searchspace(4, 3)
     sources = [make_source(searchspace, lambda x, y: float(rng.uniform(1, 10))) for _ in range(4)]
@@ -185,7 +194,7 @@ def test_static_portfolio_approximation_guarantee(seed):
             assert greedy == pytest.approx(optimal)
 
 
-def test_static_portfolio_failed_and_missing_configurations():
+def test_static_portfolio_failed_and_missing_configurations(no_references):
     searchspace = make_searchspace()
     complete = make_source(searchspace, lambda x, y: x + y)
     partial = {"6,3": 1.0, "5,3": 2.0, "1,1": None, "100,100": 0.1}  # the last one is not in the search space
@@ -200,14 +209,14 @@ def test_static_portfolio_failed_and_missing_configurations():
     assert transfer.static_portfolio() == [(6, 3)]
 
 
-def test_higher_is_better():
+def test_higher_is_better(no_references):
     searchspace = make_searchspace()
     source = make_source(searchspace, lambda x, y: x * y)
     assert TransferWarmStart([source], searchspace, "GFLOP/s", higher_is_better=True).static_portfolio() == [(6, 3)]
     assert TransferWarmStart([source], searchspace, "time").static_portfolio() == [(1, 1)]
 
 
-def test_no_candidates():
+def test_no_candidates(no_references):
     searchspace = make_searchspace()
     transfer = TransferWarmStart([{"100,100": 1.0}], searchspace, "time")
     assert transfer.next() is None
@@ -221,7 +230,7 @@ def test_no_candidates():
 # --------------------------------------------------------------------------------------------------------------------
 
 
-def test_initial_weights_are_normalized_priors():
+def test_initial_weights_are_normalized_priors(no_references):
     searchspace = make_searchspace()
     sources = [make_source(searchspace, lambda x, y: x + y)] * 3
     transfer = TransferWarmStart(sources, searchspace, "time")
@@ -239,7 +248,7 @@ def test_initial_weights_are_normalized_priors():
         TransferWarmStart(sources, searchspace, "time", options=dict(priors=[1, 2]))
 
 
-def test_ranking_loss():
+def test_ranking_loss(no_references):
     searchspace = make_searchspace()
     same = make_source(searchspace, lambda x, y: x + 10 * y)
     opposite = make_source(searchspace, lambda x, y: 100 - x - 10 * y)
@@ -277,7 +286,7 @@ def test_ranking_loss():
     np.testing.assert_allclose(transfer.weights, before)
 
 
-def test_ranking_loss_ties_and_failures():
+def test_ranking_loss_ties_and_failures(no_references):
     searchspace = make_searchspace()
     source = {"1,1": 1.0, "2,1": 2.0, "3,1": None, "4,1": None}
     transfer = TransferWarmStart([source], searchspace, "time", options=dict(tolerance=0.05, pseudo_count=1.0))
@@ -296,7 +305,7 @@ def test_ranking_loss_ties_and_failures():
     assert transfer._num_pairs[0] == 6
 
 
-def test_static_equals_adaptive_without_temperature():
+def test_static_equals_adaptive_without_temperature(no_references):
     searchspace = make_searchspace()
     rng = np.random.default_rng(1)
     sources = [make_source(searchspace, lambda x, y: float(rng.uniform(1, 10))) for _ in range(4)]
@@ -313,7 +322,7 @@ def test_static_equals_adaptive_without_temperature():
     assert run_phase(transfer, target, max_evaluations=2) == static[:2]
 
 
-def test_adaptive_follows_related_source():
+def test_adaptive_follows_related_source(no_references):
     searchspace = make_searchspace(8, 4)
     rng = np.random.default_rng(3)
     related = make_source(searchspace, lambda x, y: float(rng.uniform(1, 10)))
@@ -329,7 +338,7 @@ def test_adaptive_follows_related_source():
     assert optimum in [config_key(c) for c in evaluated]
 
 
-def test_null_source_ends_portfolio_phase():
+def test_null_source_ends_portfolio_phase(no_references):
     searchspace = make_searchspace(8, 4)
     sources = [
         make_source(searchspace, lambda x, y: x + 10 * y),
@@ -348,7 +357,7 @@ def test_null_source_ends_portfolio_phase():
     assert len(run_phase(transfer, target, max_evaluations=20)) == 20
 
 
-def test_restart():
+def test_restart(no_references):
     searchspace = make_searchspace()
     source = make_source(searchspace, lambda x, y: x + y)
     target = source
@@ -399,17 +408,25 @@ def test_random_references():
     assert [is_reference for _, is_reference in transfer._history] == [False, True] * 4
 
     # target on which what the sources consider best is worst: the references win and the null source takes over
-    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(reference_interval=2))
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(reference_interval=2, tolerance=0.0))
     unrelated = make_source(searchspace, lambda x, y: 100 - x - 0.1 * y)
     evaluated = run_phase(transfer, unrelated)
     assert transfer.stop_reason == "null_source"
     assert len(evaluated) <= 6
     assert transfer.ranking_losses[0] < 0.5 < transfer.ranking_losses[1]
 
-    # without references nothing changes, and invalid intervals are rejected
-    transfer = TransferWarmStart(sources, searchspace, "time")
-    run_phase(transfer, target)
-    assert transfer.ranking_losses[0] == 0.5 and not any(is_reference for _, is_reference in transfer._history)
+    # references are evaluated by default, every second evaluation
+    assert default_transfer_options["reference_interval"][1] == 2
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(theta=0.99, restart=True))
+    run_phase(transfer, target, max_evaluations=4)
+    assert [is_reference for _, is_reference in transfer._history] == [False, True, False, True]
+
+    # without references and for the static portfolio nothing changes, and invalid intervals are rejected
+    for options in (dict(reference_interval=None), dict(reference_interval=0), dict(adaptive=False)):
+        transfer = TransferWarmStart(sources, searchspace, "time", options=options)
+        run_phase(transfer, target)
+        assert transfer.ranking_losses[0] == 0.5
+        assert not any(is_reference for _, is_reference in transfer._history)
     for invalid in (1, -2, 2.5, True):
         with pytest.raises(ValueError):
             TransferWarmStart(sources, searchspace, "time", options=dict(reference_interval=invalid))

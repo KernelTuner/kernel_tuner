@@ -9,8 +9,9 @@ optimization algorithm, which continues as usual with the remaining budget.
 In each step of the portfolio phase, the configuration is selected that adds the most to what the already evaluated
 configurations achieve on the sources, weighted by how relevant each source appears to be for the target. The
 relevance of a source is determined from how well it ranks the configurations that have been evaluated on the target
-so far. A *null source*, which represents the case that none of the sources are related to the target, ends the
-portfolio phase early when the sources disagree with what is observed on the target.
+so far. Every second evaluation is a random configuration instead, which serves as a reference: when random
+configurations perform better on the target than those selected from the sources, the *null source*, which represents
+the case that none of the sources are related to the target, gains weight and ends the portfolio phase early.
 
 The transfer warm start is enabled by passing ``transfer_sources`` in the ``strategy_options`` of ``tune_kernel``,
 and works with every strategy:
@@ -71,12 +72,13 @@ default_transfer_options = dict(
     ),
     reference_interval=(
         "every this many evaluations of the portfolio phase, a random configuration is evaluated instead of one that "
-        "is selected from the sources (e.g. 3: every third evaluation). These random references show whether the "
+        "is selected from the sources (2: every second evaluation). These random references show whether the "
         "configurations selected from the sources are any better than random ones on the target: the more often a "
-        "random reference is the better of the two, the more weight the null source receives. The sources are also "
-        "re-weighted on how they rank the references. If None or 0, no references are evaluated and the null source "
-        "has a fixed ranking loss of 1/2",
-        None,
+        "random reference is the better of the two, the more weight the null source receives, which ends the "
+        "portfolio phase when the sources are unrelated to the target. The sources are also re-weighted on how they "
+        "rank the references. If None or 0, or if adaptive is False, no references are evaluated and the null "
+        "source has a fixed ranking loss of 1/2",
+        2,
     ),
     reference_first=(
         "the evaluation of the portfolio phase at which the first random reference is evaluated, counted from 1. "
@@ -361,7 +363,7 @@ class TransferWarmStart:
         interval = self.options["reference_interval"]
         if interval is not None and (isinstance(interval, bool) or int(interval) != interval or interval < 0):
             raise ValueError("transfer_options: reference_interval must be a non-negative whole number or None")
-        self._reference_interval = int(interval) if interval else 0
+        self._reference_interval = int(interval) if interval and self.options["adaptive"] else 0
         if self._reference_interval == 1:
             raise ValueError("transfer_options: reference_interval must be at least 2 (or None for no references)")
         first = self.options["reference_first"]
