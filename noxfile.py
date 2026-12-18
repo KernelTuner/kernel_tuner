@@ -28,7 +28,7 @@ from julia_helper import (  # noqa: E402, F401
 
 # set the test parameters
 verbose = False
-python_versions_to_test = ["3.15", "3.14", "3.13", "3.12", "3.11"]
+python_versions_to_test = ["3.15", "3.14", "3.13", "3.12"]
 nox.options.stop_on_first_error = True
 nox.options.error_on_missing_interpreters = True
 nox.options.default_venv_backend = "virtualenv"
