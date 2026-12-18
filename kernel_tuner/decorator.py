@@ -449,7 +449,9 @@ class AutotunedKernel:
         return [None if value is None else _expected_like(value, arg) for value, arg in zip(answer, kernel_args)]
 
     def _tune(self, args, kwargs, spec):
-        """Tune the kernel with tune_kernel on copies of the arguments."""
+        """Tune the kernel with tune_kernel on copies of the arguments, on the current device."""
+        import torch
+
         from kernel_tuner.interface import tune_kernel
 
         # kernel arguments passed by name are passed in the order of the signature
@@ -478,6 +480,7 @@ class AutotunedKernel:
             call_function=call_function,
             answer=self._answer(args, kwargs, kernel_args),
             atol=self.atol,
+            device=torch.cuda.current_device(),
             **self.tune_options,
         )
         logging.debug(f"tuned {self.name}: {len(results)} configurations")
@@ -518,6 +521,8 @@ _UNSUPPORTED_OPTIONS = {
     # tune_kernel matches cache files by problem size, which the decorator does not use: the results of one tuning
     # key would be reused for all others
     "cache": "use wisdom to store tuning results per tuning key",
+    # the kernel is launched on the current device, so it is also tuned there
+    "device": "the kernel is tuned on the current device, on which it is launched",
 }
 
 
@@ -606,7 +611,8 @@ def autotune(tune_params=None, *, configs=None, restrictions=None, key=None, gri
         parallel_compile, verbose, or objective. The best configuration is selected with the objective, which is
         the time by default. The strategy is brute_force by default. The options of tune_kernel that set the
         kernel, its arguments, the expected outputs, or the launch dimensions are not supported, nor is cache: use
-        wisdom to store tuning results.
+        wisdom to store tuning results. The kernel is tuned on the current device, on which it is launched, so
+        device is not supported either.
 
     :returns: A decorator that returns an AutotunedKernel.
     """

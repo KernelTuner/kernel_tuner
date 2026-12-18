@@ -220,6 +220,7 @@ def test_autotune_rejects_cache():
         ("problem_size", "grid and threads"),
         ("grid_div_x", "grid and threads"),
         ("block_size_names", "grid and threads"),
+        ("device", "current device"),
     ],
 )
 def test_autotune_rejects_options_it_sets(option, message):
@@ -481,6 +482,40 @@ def test_autotune_wisdom_shapes(tmp_path, monkeypatch):
     launch(new_kernel, 1000)
     launch(new_kernel, 2000)
     assert new_kernel.best_configs == kernel.best_configs
+
+
+_call_devices = []
+
+
+def _call_recording_device(kernel_function, args, kwargs, grid, threads, params, launch=None):
+    _call_devices.append(args[0].device)
+    return kernel_function(*args, **kwargs)
+
+
+@skip_if_no_torch
+def test_autotune_current_device():
+    """The kernel is tuned and launched on the current device, which is still current afterwards."""
+    import torch
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    module = kernel_module("torch")
+    kernel = autotune(**{**module.AUTOTUNE, "call_function": _call_recording_device})(module.scale.kernel)
+    previous = torch.cuda.current_device()
+    try:
+        torch.cuda.set_device(1)
+        a = torch.randn(1000, device="cuda")
+        c = torch.zeros_like(a)
+        _call_devices.clear()
+        kernel(c, a, 1000)
+        torch.cuda.synchronize()
+        assert torch.allclose(c, 3 * a)
+        # the copies of the arguments that are tuned, and the arguments of the user, are on device 1
+        assert len(_call_devices) > 3
+        assert set(_call_devices) == {torch.device("cuda", 1)}
+        assert torch.cuda.current_device() == 1
+    finally:
+        torch.cuda.set_device(previous)
 
 
 @skip_if_no_torch
