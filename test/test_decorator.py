@@ -205,6 +205,34 @@ def test_autotune_rejects_cache():
         autotune({"x": [1]}, cache="results.json")
 
 
+@pytest.mark.parametrize(
+    "option, message",
+    [
+        ("kernel_name", "decorated kernel"),
+        ("kernel_source", "decorated kernel"),
+        ("arguments", "arguments of the launch"),
+        ("lang", "generic_python"),
+        ("answer", "reference"),
+        ("problem_size", "grid and threads"),
+        ("grid_div_x", "grid and threads"),
+        ("block_size_names", "grid and threads"),
+    ],
+)
+def test_autotune_rejects_options_it_sets(option, message):
+    """Options of tune_kernel that the decorator sets itself, or that would have no effect, are rejected."""
+    with pytest.raises(ValueError, match=message):
+        autotune({"x": [1]}, **{option: [1]})
+    # passing the default value of tune_kernel is allowed
+    autotune({"x": [1]}, **{option: None})
+
+
+def test_autotune_rejects_unknown_options():
+    """Options are checked when the decorator is applied, not when the kernel is first launched."""
+    with pytest.raises(TypeError, match="iteration"):
+        autotune({"x": [1]}, iteration=10)
+    autotune({"x": [1]}, iterations=10, strategy="random_sample", strategy_options={"max_fevals": 5}, verify=None)
+
+
 def test_autotune_needs_call_function_for_unknown_dsls():
     with pytest.raises(ValueError, match="call_function"):
         autotune({"x": [1]})(_plain_kernel)

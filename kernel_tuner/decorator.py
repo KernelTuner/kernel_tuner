@@ -480,6 +480,38 @@ class _BoundKernel:
         return self._autotuned._launch(args, kwargs, self._spec)
 
 
+# Options of tune_kernel that cannot be passed to autotune, with what to do instead. The decorator sets the kernel,
+# its arguments, and the expected outputs itself, and takes the launch dimensions from the user's launch or from its
+# grid and threads, so the options that Kernel Tuner uses to compute these would have no effect.
+_UNSUPPORTED_OPTIONS = {
+    "kernel_name": "the decorated kernel is tuned",
+    "kernel_source": "the decorated kernel is tuned",
+    "arguments": "the kernel is tuned with copies of the arguments of the launch",
+    "lang": "the kernel is tuned with lang='generic_python'",
+    "answer": "pass reference, a function of the kernel arguments that returns the expected outputs",
+    "problem_size": "the launch dimensions are those of the launch, or pass grid and threads to autotune",
+    "grid_div_x": "the launch dimensions are those of the launch, or pass grid and threads to autotune",
+    "grid_div_y": "the launch dimensions are those of the launch, or pass grid and threads to autotune",
+    "grid_div_z": "the launch dimensions are those of the launch, or pass grid and threads to autotune",
+    "block_size_names": "the launch dimensions are those of the launch, or pass grid and threads to autotune",
+    # tune_kernel matches cache files by problem size, which the decorator does not use: the results of one tuning
+    # key would be reused for all others
+    "cache": "use wisdom to store tuning results per tuning key",
+}
+
+
+def _check_tune_options(tune_options):
+    """Raise an error for options that tune_kernel does not have, or that cannot be passed to autotune."""
+    from kernel_tuner.interface import tune_kernel
+
+    unknown = [name for name in tune_options if name not in inspect.signature(tune_kernel).parameters]
+    if unknown:
+        raise TypeError(f"autotune got unknown options {unknown}, other options are passed to tune_kernel")
+    for name, value in tune_options.items():
+        if name in _UNSUPPORTED_OPTIONS and value is not None:
+            raise ValueError(f"autotune does not support the tune_kernel option {name}: {_UNSUPPORTED_OPTIONS[name]}")
+
+
 def _single_objective(tune_options):
     """Return the objective that selects the best configuration, and whether higher values are better."""
     objectives = tune_options.get("objectives")
@@ -546,8 +578,9 @@ def autotune(tune_params=None, *, configs=None, restrictions=None, key=None, gri
 
     :param tune_options: Other options passed to tune_kernel, such as strategy, strategy_options, iterations,
         parallel_compile, verbose, or objective. The best configuration is selected with the objective, which is
-        the time by default. The strategy is brute_force by default. The cache option of tune_kernel is not
-        supported, use wisdom to store tuning results.
+        the time by default. The strategy is brute_force by default. The options of tune_kernel that set the
+        kernel, its arguments, the expected outputs, or the launch dimensions are not supported, nor is cache: use
+        wisdom to store tuning results.
 
     :returns: A decorator that returns an AutotunedKernel.
     """
@@ -561,10 +594,7 @@ def autotune(tune_params=None, *, configs=None, restrictions=None, key=None, gri
             restrictions = [restrictions, only_given_configs]
         else:
             restrictions = [*restrictions, only_given_configs]
-    if tune_options.get("cache") is not None:
-        # tune_kernel matches cache files by problem size, which the decorator does not use: the results of one
-        # tuning key would be reused for all others
-        raise ValueError("autotune does not support cache, use wisdom to store tuning results per tuning key")
+    _check_tune_options(tune_options)
     objective, objective_higher_is_better = _single_objective(tune_options)
     tune_options.setdefault("quiet", not tune_options.get("verbose", False))
     wisdom_dir = os.fspath(wisdom) if wisdom is not None else None

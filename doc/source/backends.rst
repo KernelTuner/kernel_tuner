@@ -234,8 +234,10 @@ The kernel is launched with the same call functions as ``tune_kernel``, both whi
 configuration. Pass ``call_function`` to launch the kernel in another way, or to tune kernels in other DSLs, which
 are launched with ``kernel[grid](*args)`` or ``kernel(*args)``. The call function receives the grid and thread
 block dimensions of the launch or the decorator (None if there are none). Other options of ``tune_kernel``, such as
-``strategy`` or ``iterations``, can also be passed to the decorator, except ``cache``: use ``wisdom`` instead. The
-best configuration is the one with the best value of the ``objective``, the time by default.
+``strategy`` or ``iterations``, can also be passed to the decorator, except those that set the kernel, its
+arguments, the expected outputs (use ``reference``), or the launch dimensions (use ``grid`` and ``threads``), and
+``cache``: use ``wisdom`` instead. The best configuration is the one with the best value of the ``objective``, the
+time by default.
 
 Outputs are not verified by default. To verify the outputs of every configuration, pass a ``reference`` function
 that receives the kernel arguments and returns the expected outputs, as a dictionary with the names of the output
