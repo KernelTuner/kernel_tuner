@@ -222,8 +222,9 @@ def test_autotune_rejects_options_it_sets(option, message):
     """Options of tune_kernel that the decorator sets itself, or that would have no effect, are rejected."""
     with pytest.raises(ValueError, match=message):
         autotune({"x": [1]}, **{option: [1]})
-    # passing the default value of tune_kernel is allowed
-    autotune({"x": [1]}, **{option: None})
+    # passing the default value of tune_kernel is allowed, the option is left out as the decorator may pass it itself
+    kernel = autotune({"x": [1]}, call_function=_recording_call_function, **{option: None})(_plain_kernel)
+    assert option not in kernel.tune_options
 
 
 def test_autotune_rejects_unknown_options():
@@ -460,7 +461,8 @@ def test_autotune_call_function_and_objective():
     import torch
 
     module = kernel_module("torch")
-    kernel = autotune(**module.AUTOTUNE)(module.scale.kernel)
+    # options that the decorator passes to tune_kernel itself can be None, the default of tune_kernel
+    kernel = autotune(**module.AUTOTUNE, lang=None, answer=None, problem_size=None)(module.scale.kernel)
     a = torch.randn(4096, device="cuda")
     c = torch.zeros_like(a)
 

@@ -501,7 +501,11 @@ _UNSUPPORTED_OPTIONS = {
 
 
 def _check_tune_options(tune_options):
-    """Raise an error for options that tune_kernel does not have, or that cannot be passed to autotune."""
+    """Raise an error for options that tune_kernel does not have, or that cannot be passed to autotune.
+
+    Unsupported options that are None, the default of tune_kernel, are left out of the returned options, as some of
+    these are passed to tune_kernel by the decorator itself.
+    """
     from kernel_tuner.interface import tune_kernel
 
     unknown = [name for name in tune_options if name not in inspect.signature(tune_kernel).parameters]
@@ -510,6 +514,7 @@ def _check_tune_options(tune_options):
     for name, value in tune_options.items():
         if name in _UNSUPPORTED_OPTIONS and value is not None:
             raise ValueError(f"autotune does not support the tune_kernel option {name}: {_UNSUPPORTED_OPTIONS[name]}")
+    return {name: value for name, value in tune_options.items() if name not in _UNSUPPORTED_OPTIONS}
 
 
 def _single_objective(tune_options):
@@ -594,7 +599,7 @@ def autotune(tune_params=None, *, configs=None, restrictions=None, key=None, gri
             restrictions = [restrictions, only_given_configs]
         else:
             restrictions = [*restrictions, only_given_configs]
-    _check_tune_options(tune_options)
+    tune_options = _check_tune_options(tune_options)
     objective, objective_higher_is_better = _single_objective(tune_options)
     tune_options.setdefault("quiet", not tune_options.get("verbose", False))
     wisdom_dir = os.fspath(wisdom) if wisdom is not None else None
