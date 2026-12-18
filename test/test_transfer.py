@@ -457,6 +457,41 @@ def test_random_references_when_tuning(vector_add):
     assert sum(step["reference"] for step in info["steps"]) == len(info["steps"]) // 3
 
 
+def test_source_subset_and_shuffle():
+    searchspace = make_searchspace()
+    funcs = [lambda x, y: x + y, lambda x, y: 10 - x + y, lambda x, y: x * y, lambda x, y: abs(x - 3) + y + 1]
+    sources = [make_source(searchspace, f) for f in funcs]
+
+    # every combination of two of the four sources is used once, in the order of itertools.combinations
+    expected = [[f"source_{i}" for i in c] for c in itertools.combinations(range(4), 2)]
+    found = []
+    for index in range(len(expected)):
+        transfer = TransferWarmStart(sources, searchspace, "time", options=dict(source_subset=[2, index]))
+        assert transfer.num_sources == 2
+        found.append(transfer.source_names)
+    assert found == expected
+    # the combination wraps around, and with at least as many sources as there are, all are used
+    assert TransferWarmStart(sources, searchspace, "time", options=dict(source_subset=[2, 6])).source_names == found[0]
+    assert TransferWarmStart(sources, searchspace, "time", options=dict(source_subset=[7, 3])).num_sources == 4
+    # priors follow the subset
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(source_subset=[1, 2], priors=[1, 1, 6, 1]))
+    assert transfer.source_names == ["source_2"]
+    assert transfer.source_weights["source_2"] == pytest.approx(0.5)
+    for invalid in (3, [0, 0], [2, -1], ["a", 1]):
+        with pytest.raises(ValueError):
+            TransferWarmStart(sources, searchspace, "time", options=dict(source_subset=invalid))
+
+    # shuffling keeps the objective values of a source but re-assigns them to its configurations, reproducibly
+    plain = TransferWarmStart(sources, searchspace, "time")
+    shuffled = TransferWarmStart(sources, searchspace, "time", options=dict(shuffle_sources=1))
+    again = TransferWarmStart(sources, searchspace, "time", options=dict(shuffle_sources=1))
+    other = TransferWarmStart(sources, searchspace, "time", options=dict(shuffle_sources=2))
+    assert np.array_equal(shuffled._cost, again._cost)
+    assert not np.array_equal(shuffled._cost, plain._cost)
+    assert not np.array_equal(shuffled._cost, other._cost)
+    assert np.array_equal(np.sort(shuffled._cost, axis=1), np.sort(plain._cost, axis=1))
+
+
 def test_selection_alternatives():
     searchspace = make_searchspace()
     # three sources: two that prefer a small x and one that prefers a large x; y matters little

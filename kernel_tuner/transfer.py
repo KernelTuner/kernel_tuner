@@ -34,6 +34,7 @@ collection of cache files of the same kernel, where each in turn is the target (
 """
 
 import glob
+import itertools
 import logging
 import math
 from pathlib import Path
@@ -97,6 +98,18 @@ default_transfer_options = dict(
     nearest_source=(
         "the source used by selection='nearest_source': its position in transfer_sources, or (part of) its file "
         "name. If None, the source with the highest mean rank correlation to the other sources is used",
+        None,
+    ),
+    source_subset=(
+        "use only part of the sources, intended for studying the effect of the number of sources: [n, j] uses the "
+        "j-th combination (counted from 0, in the order of itertools.combinations) of n of the sources. With n "
+        "larger than the number of sources all sources are used, and j wraps around. If None, all sources are used",
+        None,
+    ),
+    shuffle_sources=(
+        "intended for studying sources that are unrelated to the target: when set to a whole number, the objective "
+        "values of each source are randomly re-assigned to its configurations, with this number as the seed. If "
+        "None, the sources are used as they are",
         None,
     ),
 )
@@ -310,11 +323,37 @@ class TransferWarmStart:
         ]
         if len(sources) == 0:
             raise ValueError("At least one transfer source is required")
+        priors_option = self.options["priors"]
+        subset = self.options["source_subset"]
+        if subset is not None:
+            try:
+                subset_size, subset_index = (int(v) for v in subset)
+            except (TypeError, ValueError):
+                raise ValueError("transfer_options: source_subset must be [number of sources, combination]") from None
+            if subset_size < 1 or subset_index < 0:
+                raise ValueError("transfer_options: source_subset needs at least one source and a combination >= 0")
+            if subset_size < len(sources):
+                num_combinations = math.comb(len(sources), subset_size)
+                chosen = next(
+                    itertools.islice(
+                        itertools.combinations(range(len(sources)), subset_size), subset_index % num_combinations, None
+                    )
+                )
+                sources = [sources[i] for i in chosen]
+                if priors_option is not None and len(priors_option) == len(self.source_names):
+                    priors_option = [priors_option[i] for i in chosen]
+                self.source_names = [self.source_names[i] for i in chosen]
         self.num_sources = len(sources)
 
         # load the sources and restrict them to the configurations of the target search space
         param_names = list(searchspace.tune_params.keys())
         archives = [load_source(source, param_names, objective) for source in sources]
+        shuffle_seed = self.options["shuffle_sources"]
+        if shuffle_seed is not None and shuffle_seed is not False:
+            for i, archive in enumerate(archives):
+                keys_sorted = sorted(archive.keys())
+                order = np.random.default_rng([int(shuffle_seed), i]).permutation(len(keys_sorted))
+                archives[i] = {key: archive[keys_sorted[j]] for key, j in zip(keys_sorted, order)}
         in_any_source = set().union(*[archive.keys() for archive in archives])
         self.candidates = [tuple(c) for c in searchspace.list if config_key(c) in in_any_source]
         keys = [config_key(c) for c in self.candidates]
@@ -335,7 +374,7 @@ class TransferWarmStart:
                 warn(f"Transfer source {self.source_names[i]} has no valid configurations in the target search space")
 
         # priors, with the null source at index 0
-        priors = self.options["priors"]
+        priors = priors_option
         if priors is None:
             priors = np.ones(self.num_sources)
         priors = np.asarray(priors, dtype=float)
