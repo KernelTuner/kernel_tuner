@@ -442,22 +442,18 @@ class AutotunedKernel:
         )
 
         kernel_args = [_to_torch(arg) for arg in kernel_args]
-        options = dict(self.tune_options)
-        options.setdefault("strategy", "brute_force")
-        options.setdefault("quiet", True)
-        restrictions = options.pop("restrictions", self.restrictions)
         results, _ = tune_kernel(
             self.name,
             self.source_file,
             1,
             kernel_args,
             self.tune_params,
-            restrictions=restrictions,
+            restrictions=self.restrictions,
             lang="generic_python",
             call_function=call_function,
             answer=self._answer(args, kwargs, kernel_args),
             atol=self.atol,
-            **options,
+            **self.tune_options,
         )
         logging.debug(f"tuned {self.name}: {len(results)} configurations")
         return results
