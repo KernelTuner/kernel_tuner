@@ -723,7 +723,7 @@ def tune_kernel(
     )
 
     # ensure there is always at least three names
-    util.append_default_block_size_names(block_size_names)
+    block_size_names = util.append_default_block_size_names(block_size_names)
 
     # if Julia, infer the Julia backend from the kernelsource
     if kernelsource.lang.upper() == "JULIA":
@@ -1036,9 +1036,12 @@ def run_kernel(
         params = util.julia_list_of_pairs_to_dict(params)
         # convert scalars without explicit types to numpy scalars
         arguments = [numpy.array(a)[()] if numpy.isscalar(a) else a for a in arguments]
+        grid_div_x = util.possible_julia_vector_to_list(grid_div_x)
+        grid_div_y = util.possible_julia_vector_to_list(grid_div_y)
+        grid_div_z = util.possible_julia_vector_to_list(grid_div_z)
     block_size_names = util.possible_julia_vector_to_list(block_size_names)
     # ensure there is always at least three names
-    util.append_default_block_size_names(block_size_names)
+    block_size_names = util.append_default_block_size_names(block_size_names)
 
     _check_user_input(kernel_name, kernelsource, arguments, block_size_names)
 
@@ -1112,7 +1115,9 @@ def run_kernel(
                     results.append(torch.empty(arg.shape, dtype=arg.dtype, device="cpu"))
                     dev.memcpy_dtoh(results[-1], gpu_args[i])
                 else:
-                    results.append(numpy.zeros_like(arg))
+                    # numpy.zeros_like on a wrapped Julia array is very slow (element-wise), while numpy.asarray is a
+                    # zero-copy view
+                    results.append(numpy.zeros_like(numpy.asarray(arg) if util.is_julia_array(arg) else arg))
                     dev.memcpy_dtoh(results[-1], gpu_args[i])
     finally:
         # undo the changes the backend made to the process, such as the current device

@@ -16,7 +16,7 @@
 
 
 Create optimized GPU applications in any mainstream GPU 
-programming language (CUDA, HIP, OpenCL, OpenACC, OpenMP) or Python-based DSL (Triton, TileLang, Tilus, cuTile, CuTe DSL, Warp, Taichi, Numba, CuPy).
+programming language (CUDA, HIP, OpenCL, OpenACC, OpenMP) or Python-based DSL (Triton, TileLang, Tilus, cuTile, CuTe DSL, Warp, Taichi, Numba, CuPy). For Julia, see [KernelTuner.jl](https://github.com/KernelTuner/KernelTuner.jl).
 
 What Kernel Tuner does:
 

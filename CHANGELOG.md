@@ -3,8 +3,7 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
-- Require Python 3.12.2 or newer, Python 3.10 and 3.11 are no longer supported
-- Fix `np.shuffle` crash and wrong return type in `Searchspace` distributed random and LHS samplers
+- Require Python 3.12.2 or newer, Python 3.11 is no longer supported
 - Add support for tuning kernels written in Python DSLs, such as Triton, Numba, Warp, Taichi, Tilus, TileLang, CuTe, cuTile, and CuPy (cupyx.jit), using `lang="generic_python"` and a `call_function`
 - Detect kernels in Python files as `lang="generic_python"`, and detect the DSL of Python kernels to select a default `call_function` when none is given
 - Add `parallel_compile` option to compile kernels in parallel threads before benchmarking them one after the other, supported by the CUDA backends and all Python DSLs. Numba, Warp, cuTile, CuTe, and Tilus kernels are compiled in worker processes instead of threads, Taichi kernels one at a time in the main thread
@@ -15,6 +14,34 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - Change PyCUDA backend to copy PyTorch CUDA tensors to a separate device allocation, the user's tensors are no longer modified by the kernel
 - Fix output verification failing for PyTorch tensors as expected answers
 - Fix outputs not being reset between kernel runs for PyTorch tensors in the PyCUDA backend
+
+## [1.6.1] - 2026-12-09
+- Fix HIP device UUID handling for integrated GPUs in #427
+- Improved the Julia backend (#428):
+  - GPU detection and backend selection now use GPUDiscovery.jl; backends are named `cuda`, `rocm`, `oneapi`, `metal` and `cpu` (legacy names still work in `compiler_options`).
+  - Moved `detect_julia_gpu_backends` to `kernel_tuner.backends.julia`, removed the `julia_backend_available_*` functions, and replaced `supported_float_types` with `float_types()`.
+  - Kernels launch only the required work items, as in KernelAbstractions.
+  - Julia types can be tunable values (e.g. `"Float16"`), and outputs of types unsupported by NumPy (e.g. BFloat16) can be verified.
+  - AMDGPU.jl uses a local ROCm when found (`KERNEL_TUNER_JULIA_LOCAL_ROCM=no` to disable).
+  - The kernel source is evaluated once per tuning run, and nothing is defined in Julia's `Main`.
+  - Fixed CUDA event timing, inferring the AMD backend from the kernel source, and the Metal observer on virtual GPUs.
+- Fixed `run_kernel` with Julia vectors for `grid_div_x/y/z`.
+- `block_size_names` accepts tuples and no longer modifies its input.
+- The AMD observers use the `amdsmi` that ships with ROCm when it is not installed.
+- Fixed a bug involving PyMoo calling CostFunc wrong.
+
+## [1.6.0] - 2026-11-13
+- Extended Julia functionality:
+  - Implemented Julia observers for Metal, Nvidia and AMD energy measurements.
+  - Improved timing stability. 
+  - Include the new tests of #407, additional new and updated tests.
+  - Fixed issue #423.
+- Improved performance and data handling.
+- Improved NVML and AMD observers.
+- Improved signal handling.
+- Added Python 3.15 support, dropped 3.10 support due to removed support from required dependencies. 
+- Removed tomli dependency in favor of built-in tomllib.
+- Fix `np.shuffle` crash and wrong return type in `Searchspace` distributed random and LHS samplers.
 
 ## [1.5.0] - 2026-08-20
 - Kernel Tuner can now be used from Julia, [see KernelTuner.jl](https://github.com/KernelTuner/KernelTuner.jl)

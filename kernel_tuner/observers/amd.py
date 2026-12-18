@@ -1,7 +1,10 @@
-import amdsmi
 import logging
-import numpy as np
+import os
+import sys
 import time
+import warnings
+
+import numpy as np
 
 # Trapz was renamed to trapezoid in Numpy 2.0
 try:
@@ -10,9 +13,45 @@ except ImportError:
     from numpy import trapz as trapezoid
 
 from uuid import UUID
+
 from kernel_tuner.observers import BenchmarkObserver, ContinuousObserver
 
 logger = logging.getLogger(__name__)
+
+
+def _import_amdsmi(roots=None):
+    """Import amdsmi: the installed package, otherwise the copy that comes with ROCm.
+
+    ROCm ships the Python package in ``share/amd_smi``. That copy matches the installed ROCm library and is imported
+    from there without installing it, so that it also works in Python environments that are recreated, such as those
+    of juliapkg and CondaPkg.jl. ROCm is found with the environment variables ``ROCM_PATH``, ``ROCM_HOME`` and
+    ``HIP_PATH`` (set by e.g. a ROCm module), or in ``/opt/rocm``.
+    """
+    try:
+        import amdsmi
+
+        return amdsmi
+    except ImportError:
+        pass
+    if roots is None:
+        roots = [os.environ.get(var) for var in ("ROCM_PATH", "ROCM_HOME", "HIP_PATH")] + ["/opt/rocm"]
+    for root in filter(None, roots):
+        path = os.path.join(root, "share", "amd_smi")
+        if os.path.isdir(os.path.join(path, "amdsmi")):
+            sys.path.append(path)
+            with warnings.catch_warnings():
+                # the ctypes structures of amdsmi trigger a DeprecationWarning on Python 3.14 and later
+                warnings.simplefilter("ignore", DeprecationWarning)
+                import amdsmi
+
+            return amdsmi
+    raise ImportError(
+        "The AMD observers need the Python package amdsmi, which comes with ROCm. Load the ROCm module or set "
+        "ROCM_PATH to the ROCm directory, so that it is found in $ROCM_PATH/share/amd_smi, or install it from there."
+    )
+
+
+amdsmi = _import_amdsmi()
 
 
 def _find_device_by_uuid(devices, hip_uuid):
@@ -77,7 +116,6 @@ class AMDDevice:
 
     def total_energy_usage(self):
         """Returns total energy usage since startup."""
-
         result = amdsmi.amdsmi_get_energy_count(self.device)
 
         # This field changed name in rocm 6.4
@@ -92,18 +130,17 @@ class AMDDevice:
     def current_power_usage(self):
         info = amdsmi.amdsmi_get_power_info(self.device)
 
-        if "current_socket_power" in info:
-            # For newer Mi300+ cards
-            return info["current_socket_power"]
-        elif "average_socket_power" in info:
-            # For older cards
-            return info["average_socket_power"]
-        else:
-            raise RuntimeError(f"invalid result from amdsmi_get_power_info: {info}")
+        # Newer MI300+ cards report "current_socket_power", older cards (e.g., MI210) only "average_socket_power".
+        # Unsupported fields are present but have the value "N/A", so check the value rather than the key.
+        for key in ("current_socket_power", "average_socket_power", "socket_power"):
+            value = info.get(key)
+            if value is not None and not isinstance(value, str):
+                return value
+
+        raise RuntimeError(f"invalid result from amdsmi_get_power_info: {info}")
 
     def core_voltage(self):
         """Returns current voltage in Volt."""
-
         milli_volt = amdsmi.amdsmi_get_gpu_volt_metric(
             self.device,
             amdsmi.AmdSmiVoltageType.VDDGFX,
@@ -227,8 +264,7 @@ class AMDSMIContinuousObserver(ContinuousObserver):
 
 
 class AMDSMIObserver(BenchmarkObserver):
-    """
-    BenchmarkObserver that uses amdsmi to monitor AMD GPUs and measure energy usage (`energy`),
+    """BenchmarkObserver that uses amdsmi to monitor AMD GPUs and measure energy usage (`energy`),
     core clock frequency (`core_freq`), memory clock frequency (`mem_freq`), temperature (`temperature`),
     and core voltage (`core_voltage`).
     """
@@ -242,8 +278,7 @@ class AMDSMIObserver(BenchmarkObserver):
         use_continuous_observer=True,
         continuous_duration=1.0,
     ):
-        """
-        Initialize the AMDSMIObserver.
+        """Initialize the AMDSMIObserver.
 
         Supported observables are: `energy`, `core_freq`, `mem_freq`, `temperature`, and `core_voltage`.
 

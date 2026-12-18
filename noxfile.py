@@ -17,11 +17,18 @@ from nox_poetry import Session, session
 # TODO this should be changed to something more robust
 REPO_ROOT = Path(__file__).parent.joinpath(Path("kernel_tuner/backends")).resolve()
 sys.path.append(str(REPO_ROOT))
-from julia_helper import backend_map, detect_julia_gpu_backends  # noqa: E402, F401
+from julia_helper import (  # noqa: E402, F401
+    CUDA_TOOLKIT_JLLS,
+    GPUDISCOVERY,
+    ROCM_RUNTIME,
+    backend_map,
+    local_cuda_toolkit_preferences,
+    local_rocm_preferences,
+)
 
 # set the test parameters
 verbose = False
-python_versions_to_test = ["3.14", "3.13", "3.12"]
+python_versions_to_test = ["3.15", "3.14", "3.13", "3.12"]
 nox.options.stop_on_first_error = True
 nox.options.error_on_missing_interpreters = True
 nox.options.default_venv_backend = "virtualenv"
@@ -145,6 +152,7 @@ def tests(session: Session) -> None:
     small_disk = False
     skip_gpu = False
     github_action = False
+    session_posargs = []
     if session.posargs:
         for arg in session.posargs:
             if arg.lower() == "skip-gpu":
@@ -171,7 +179,8 @@ def tests(session: Session) -> None:
             elif arg.lower() == "github-action":
                 github_action = True
             else:
-                raise ValueError(f"Unrecognized argument {arg}")
+                session_posargs.append(arg)
+                session.warn(f"Unrecognized argument {arg}, passing to pytest")
     if install_julia == False and julia_use_gpu == True:
         raise ValueError("Cannot use Julia GPU backend if Julia is disabled")
     if skip_gpu == True and julia_use_gpu == True:
@@ -342,7 +351,7 @@ def tests(session: Session) -> None:
         # set the Julia version
         # when changed, also see `require_julia` in Project.toml and the Julia version in the GitHub Actions workflow
         if github_action:
-            preamble = "import juliapkg; juliapkg.require_julia('1.11')"    # must match the setup-julia action
+            preamble = "import juliapkg; juliapkg.require_julia('1.13')"    # must match the setup-julia action
         else:
             preamble = "import juliapkg; juliapkg.require_julia('1.11, 2')" # meaning >= 1.11, < 2.0
         # call JuliaPKG to precompile packages in the session environment
@@ -365,12 +374,44 @@ def tests(session: Session) -> None:
         session.env["PYTHON_JULIAPKG_PROJECT"] = julia_project_path
         env_vars["PYTHON_JULIAPKG_PROJECT"] = julia_project_path
         # install any additional dependencies used by the tests, as `check_package_and_install` won't work from Nox
+        gpu_backends_string = ""
+        # the backend uses GPUDiscovery.jl to choose the platform
+        session.run(
+            "python", "-c",
+            f"{preamble}; juliapkg.add('{GPUDISCOVERY['name']}', '{GPUDISCOVERY['uuid']}', "
+            f"version='{GPUDISCOVERY['version']}'); juliapkg.resolve()",
+        )
+        if not julia_use_gpu and "GPUDISCOVERY_PLATFORM" not in session.env:
+            # use the CPU backend, also where GPUDiscovery.jl finds a GPU (e.g. the virtual GPU of a macOS runner),
+            # as its package is not installed here and installing it during a test takes too long
+            session.env["GPUDISCOVERY_PLATFORM"] = "cpu"
+            env_vars["GPUDISCOVERY_PLATFORM"] = "cpu"
         if julia_use_gpu:
-            gpu_backends_string = "".join(
-                f'juliapkg.add("{backend_map[backend]["pkg"]}"); ' if backend_map[backend]["pkg"] else "" for backend in detect_julia_gpu_backends()
+            # detect the GPUs with GPUDiscovery.jl in the session environment, as the backend does
+            detected = session.run(
+                "python", "-c",
+                "from kernel_tuner.backends.julia import detect_julia_gpu_backends; "
+                "print('JULIA_BACKENDS=' + ','.join(detect_julia_gpu_backends()))",
+                silent=True,
             )
-        else:
-            gpu_backends_string = ""
+            julia_backends = next(
+                line for line in detected.splitlines() if line.startswith("JULIA_BACKENDS=")
+            ).split("=", 1)[1].split(",")
+            session.log(f"Detected Julia backends: {julia_backends}")
+            for backend in julia_backends:
+                if backend_map[backend]["package"] is None:
+                    continue
+                for pkg in [backend_map[backend]["package"]] + backend_map[backend].get("extra_packages", []):
+                    gpu_backends_string += f'juliapkg.add("{pkg}"); '
+                if backend == "cuda":
+                    # use a compatible local CUDA toolkit instead of letting CUDA.jl download one, if available
+                    for jll, preferences in (local_cuda_toolkit_preferences() or {}).items():
+                        gpu_backends_string += f'juliapkg.add("{jll}", "{CUDA_TOOLKIT_JLLS[jll]}", preferences={preferences!r}); '
+                if backend == "rocm":
+                    # use the local ROCm instead of letting AMDGPU.jl download one, if available
+                    for pkg, prefs in (local_rocm_preferences() or {}).items():
+                        gpu_backends_string += f'juliapkg.add("{pkg}", "{ROCM_RUNTIME[pkg]}", preferences={prefs!r}); '
+
         session.run(
             "python", "-c", 
             f"{preamble}; juliapkg.resolve(); juliapkg.add('KernelAbstractions'); {gpu_backends_string} juliapkg.resolve();", 
@@ -406,11 +447,11 @@ def tests(session: Session) -> None:
     # for the last Python version session if all optional dependencies are enabled:
     if session.python == python_versions_to_test[-1] and full_install:
         # run pytest on the package to generate the correct coverage report
-        session.run("pytest", external=False, env=env_vars)
+        session.run("pytest", *session_posargs, external=False, env=env_vars)
     else:
         # for the other Python version sessions:
         # run pytest without coverage reporting
-        session.run("pytest", "--no-cov", external=False, env=env_vars)
+        session.run("pytest", "--no-cov", *session_posargs, external=False, env=env_vars)
 
     # warn if no coverage report
     if not full_install:

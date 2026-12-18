@@ -86,7 +86,9 @@ class NpEncoder(json.JSONEncoder):
         return super(NpEncoder, self).default(obj)
 
 
-def get_result_cost(result: dict, objectives: list[str], objective_higher_is_better: list[bool], invalid_value) -> list[float]:
+def get_result_cost(
+    result: dict, objectives: list[str], objective_higher_is_better: list[bool], invalid_value
+) -> list[float]:
     """Returns the cost of a result, taking the objective directions into account."""
     # return the highest cost for invalid results
     if "__error__" in result:
@@ -125,6 +127,40 @@ SHARED_MEMORY_ERROR = "uses too much shared data"
 
 class StopCriterionReached(Exception):
     """Exception thrown when a stop criterion has been reached."""
+
+
+def is_interrupt(exception) -> bool:
+    """Whether `exception`, or an exception that caused it, is an interrupt (Ctrl-C).
+
+    With the Julia backend, Julia handles the interrupt signal, so Ctrl-C arrives as a Julia `InterruptException`,
+    wrapped in a `JuliaError` by JuliaCall, and possibly re-raised as another exception by the backend.
+    """
+    seen = set()
+    pending = [exception]
+    while pending:
+        exc = pending.pop()
+        if exc is None or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if isinstance(exc, KeyboardInterrupt):
+            return True
+        if type(exc).__name__ == "JuliaError":
+            julia_exception = repr(getattr(exc, "exception", ""))
+            # an interrupt in Julia, or a KeyboardInterrupt in Python code called from Julia
+            if "InterruptException" in julia_exception or "KeyboardInterrupt" in julia_exception:
+                return True
+        pending.extend([exc.__cause__, exc.__context__])
+    return False
+
+
+def raise_if_interrupt(exception):
+    """Raise a `KeyboardInterrupt` if `exception` is caused by an interrupt, so that it stops tuning.
+
+    Use this in handlers that catch any exception, as an interrupt arriving through Julia (see `is_interrupt`) would
+    otherwise only make the current configuration fail.
+    """
+    if is_interrupt(exception):
+        raise KeyboardInterrupt() from exception
 
 
 try:
@@ -381,7 +417,7 @@ def check_tune_params_list(tune_params, observers, simulation_mode=False):
 def check_block_size_names(block_size_names):
     if block_size_names is not None:
         # do some type checks for the user input
-        if not isinstance(block_size_names, list):
+        if not isinstance(block_size_names, (list, tuple)):
             raise ValueError("block_size_names should be a list of strings!", block_size_names, type(block_size_names))
         if len(block_size_names) > 3:
             raise ValueError("block_size_names should not contain more than 3 names!", block_size_names)
@@ -394,11 +430,14 @@ def check_block_size_names(block_size_names):
 
 
 def append_default_block_size_names(block_size_names):
+    """Returns the block size names as a new list, padded with the default names to at least three names.
+
+    Any sequence is accepted (e.g. a tuple, or a Julia vector), and the one passed in is not modified.
+    """
     if block_size_names is None:
-        return
-    for i, name in enumerate(default_block_size_names):
-        if len(block_size_names) < i + 1:
-            block_size_names.append(name)
+        return None
+    block_size_names = list(block_size_names)
+    return block_size_names + default_block_size_names[len(block_size_names) :]
 
 
 def check_block_size_params_names_list(block_size_names, tune_params, warn_if_unused=True):
@@ -668,6 +707,12 @@ def get_config_string(params, keys=None, units=None):
 
 def get_grid_dimensions(current_problem_size, params, grid_div, block_size_names):
     """Compute grid dims based on problem sizes and listed grid divisors."""
+    divisors = get_grid_divisors(params, grid_div, block_size_names)
+    return tuple(int(np.ceil(float(current_problem_size[i]) / float(d))) for i, d in enumerate(divisors))
+
+
+def get_grid_divisors(params, grid_div, block_size_names):
+    """Compute the grid divisor per dimension from the listed grid divisors (by default the block size)."""
 
     def get_dimension_divisor(divisor, default, params):
         divisor_num = 1
@@ -690,8 +735,33 @@ def get_grid_dimensions(current_problem_size, params, grid_div, block_size_names
 
         return divisor_num
 
-    divisors = [get_dimension_divisor(d, block_size_names[i], params) for i, d in enumerate(grid_div)]
-    return tuple(int(np.ceil(float(current_problem_size[i]) / float(d))) for i, d in enumerate(divisors))
+    return [get_dimension_divisor(d, block_size_names[i], params) for i, d in enumerate(grid_div)]
+
+
+def get_ndrange(problem_size, grid_div, params, block_size_names=None):
+    """Compute the number of work items per dimension that the problem needs, as KernelAbstractions' ``ndrange``.
+
+    Without a grid divisor this is the problem size, as when launching a KernelAbstractions kernel yourself. With a grid
+    divisor, it is the problem size times the block size divided by the grid divisor, rounded up, in as many
+    workgroups as the grid: e.g. the problem size divided by the work per thread for a divisor of the block size times
+    the work per thread. Kernel Tuner launches whole thread blocks (grid times block size work items), whereas
+    KernelAbstractions skips the work items beyond the ndrange.
+    """
+    threads = get_thread_block_dimensions(params, block_size_names)
+    current_problem_size = get_problem_size(problem_size, params)
+    divisors = get_grid_divisors(params, grid_div, block_size_names)
+    grid = get_grid_dimensions(current_problem_size, params, grid_div, block_size_names)
+    ndrange = []
+    for size, div, divisor, block, blocks in zip(current_problem_size, grid_div, divisors, threads, grid):
+        if div is None:
+            # the default divisor is the block size, or 1 if it is not a tunable parameter (Kernel Tuner then
+            # launches as many thread blocks as the problem size): either way, the work items are the problem size
+            ndrange.append(int(size))
+            continue
+        items = int(np.ceil(float(size) * float(block) / float(divisor)))
+        # same number of workgroups as the grid, also if rounding errors would make it differ
+        ndrange.append(min(max(items, (blocks - 1) * block + 1), blocks * block))
+    return tuple(ndrange)
 
 
 def get_instance_string(params):
@@ -929,14 +999,25 @@ def get_total_timings(results, env, overhead_time):
 
 def print_config(config, tuning_options, runner):
     """Print the configuration string with tunable parameters and benchmark results."""
-    print_config_output(tuning_options.tune_params, config, runner.quiet, tuning_options.metrics, runner.units)
+    print_config_output(tuning_options, config, runner.quiet, runner.units)
 
 
-def print_config_output(tune_params, params, quiet, metrics, units):
+def print_config_output(tuning_options, params, quiet, units):
     """Print the configuration string with tunable parameters and benchmark results."""
-    print_keys = list(tune_params.keys()) + ["time"]
-    if metrics:
-        print_keys += metrics.keys()
+    objectives = list(tuning_options.get('objectives', []))
+    if tuning_options.get('objective', None) is not None:
+        if isinstance(tuning_options.objective, list):
+            for obj in tuning_options.objective:
+                if obj not in objectives:
+                    objectives.append(obj)
+        else:
+            if tuning_options.objective not in objectives:
+                objectives.append(tuning_options.objective)
+    if "time" not in objectives:
+        objectives.append("time")
+    print_keys = list(tuning_options.tune_params.keys()) + objectives
+    if tuning_options.get('metrics', dict()):
+        print_keys += [k for k in tuning_options.metrics.keys() if k not in print_keys]
     output_string = get_config_string(params, print_keys, units)
     if not quiet:
         print(output_string)
@@ -1491,7 +1572,7 @@ def check_matching_problem_size(cached_problem_size, problem_size):
 
 
 def open_cachefile(cachefile, mode):
-    """ Open a cachefile for reading or writing (depending on mode) """
+    """Open a cachefile for reading or writing (depending on mode)"""
     if cachefile[-3:] == ".gz":
         return gzip.open(cachefile, mode)
     return open(cachefile, mode)

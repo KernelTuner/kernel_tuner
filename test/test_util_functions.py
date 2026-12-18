@@ -71,6 +71,26 @@ def test_get_grid_dimensions1():
     assert grid[2] == 1
 
 
+def test_get_ndrange():
+    """The ndrange is the number of work items the problem needs, in as many workgroups as the grid."""
+    params = {"block_size_x": 256, "block_size_y": 4, "wpt": 4}
+    names = ["block_size_x", "block_size_y", "block_size_z"]
+    # default grid divisors (the block sizes): the problem size
+    assert get_ndrange((1000, 30, 1), (None, None, None), params, names) == (1000, 30, 1)
+    # each work item handles `wpt` elements along x
+    assert get_ndrange((1000, 30, 1), (["block_size_x", "wpt"], None, None), params, names) == (250, 30, 1)
+    # without a grid divisor, also if the block size is not a tunable parameter: the problem size
+    assert get_ndrange((3, 1, 1), (None, None, None), {}, names) == (3, 1, 1)
+    # a grid divisor of 1: the problem size is the number of workgroups, all their work items are needed
+    assert get_ndrange((3, 1, 1), ([], None, None), params, names) == (768, 1, 1)
+    # always the same number of workgroups as the grid
+    for size in range(1, 1100, 7):
+        for grid_div in ((None, None, None), (["block_size_x", "wpt"], None, None), ("block_size_x*3", None, None)):
+            ndrange = get_ndrange((size, 1, 1), grid_div, params, names)
+            grid = get_grid_dimensions((size, 1, 1), params, grid_div, names)
+            assert -(-ndrange[0] // params["block_size_x"]) == grid[0]
+
+
 def test_get_grid_dimensions2():
     problem_size = (1024, 1024, 1)
     params = {"block_x": 41, "block_y": 37}
@@ -515,6 +535,18 @@ def test_check_tune_params_list3():
             check_tune_params_list(tune_params, [])
 
 
+def test_append_default_block_size_names():
+    assert append_default_block_size_names(None) is None
+    assert append_default_block_size_names([]) == ["block_size_x", "block_size_y", "block_size_z"]
+    # a tuple is accepted as well, and the names passed in are not modified
+    names = ("bx",)
+    assert append_default_block_size_names(names) == ["bx", "block_size_y", "block_size_z"]
+    names = ["bx", "by"]
+    assert append_default_block_size_names(names) == ["bx", "by", "block_size_z"]
+    assert names == ["bx", "by"]
+    assert append_default_block_size_names(["bx", "by", "bz", "bw"]) == ["bx", "by", "bz", "bw"]
+
+
 def test_check_block_size_params_names_list():
     def test_warnings(function, args, number, warning_type):
         with warnings.catch_warnings(record=True) as w:
@@ -921,3 +953,34 @@ def test_convert_constraint_lambdas_illformatted():
         print(result)
     except ValueError:
         pass
+
+
+class JuliaError(Exception):
+    """Stand-in for JuliaCall's JuliaError, which holds the Julia exception in `exception`."""
+
+    def __init__(self, exception):
+        super().__init__(exception)
+        self.exception = exception
+
+
+def test_is_interrupt():
+    from kernel_tuner.util import is_interrupt, raise_if_interrupt
+
+    assert is_interrupt(KeyboardInterrupt())
+    assert is_interrupt(JuliaError("InterruptException()"))
+    assert is_interrupt(JuliaError("Python: KeyboardInterrupt"))  # from Python code called from Julia
+    assert not is_interrupt(JuliaError("BoundsError()"))
+    assert not is_interrupt(RuntimeError("Kernel launch failed"))
+
+    # an interrupt re-raised as another exception by a backend
+    try:
+        try:
+            raise JuliaError("InterruptException()")
+        except JuliaError as e:
+            raise RuntimeError("Julia synchronize failed") from e
+    except RuntimeError as e:
+        assert is_interrupt(e)
+        with pytest.raises(KeyboardInterrupt):
+            raise_if_interrupt(e)
+
+    raise_if_interrupt(RuntimeError("not an interrupt"))  # does nothing

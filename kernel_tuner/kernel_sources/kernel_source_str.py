@@ -182,7 +182,7 @@ class KernelSourceStr(KernelSource):
         kernel_string = self.get_kernel_string(0)
         if kernel_string.find("using CUDA") != -1:
             backend = "cuda"
-        elif kernel_string.find("using ROCBackend") != -1:
+        elif kernel_string.find("using AMDGPU") != -1:
             backend = "amd"
         elif kernel_string.find("using oneAPI") != -1:
             backend = "intel"

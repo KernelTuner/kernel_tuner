@@ -47,7 +47,9 @@ _KernelInstance = namedtuple(
         "grid",
         "params",
         "arguments",
+        "ndrange",  # the number of work items for KernelAbstractions (Julia), None for other languages
     ],
+    defaults=[None],
 )
 
 
@@ -271,7 +273,7 @@ class DeviceInterface(object):
 
         # Take list of observers from self.dev because Backends tend to add their own observer
         self.benchmark_observers = [
-            obs for obs in self.dev.observers if not isinstance(obs, (ContinuousObserver, PrologueObserver))
+            obs for obs in self.dev.observers if (not isinstance(obs, (ContinuousObserver, PrologueObserver)) and not obs.passthrough_observer)
         ]
 
         self.iterations = iterations
@@ -336,11 +338,27 @@ class DeviceInterface(object):
         for obs in self.continuous_observers:
             obs.before_start()
         self.dev.start_event()
-        for _ in range(iterations):
+        # for very short kernels, launching can take longer than running the kernel, so `iterations` launches would take
+        # much longer than `duration`; stop launching once `duration` has passed, the GPU has been as busy as it can be
+        launch_deadline = time.perf_counter() + duration
+        # the observers are polled while launching too, as the GPU may finish right after the last launch, which leaves
+        # no time to poll afterwards; at most once per `poll_interval`, so that polling hardly delays the launches
+        poll_interval = 1e-3
+        last_poll = None
+        for i in range(iterations):
             self.run_kernel_bench(func, gpu_args, threads, grid, stream=None, params=params)
+            now = time.perf_counter()
+            if i == 0:
+                for obs in self.continuous_observers:
+                    obs.after_start()
+                last_poll = now
+            elif now - last_poll >= poll_interval:
+                for obs in self.continuous_observers:
+                    obs.during()
+                last_poll = now
+            if now > launch_deadline:
+                break
         self.dev.stop_event()
-        for obs in self.continuous_observers:
-            obs.after_start()
         while not self.dev.kernel_finished():
             for obs in self.continuous_observers:
                 obs.during()
@@ -400,6 +418,7 @@ class DeviceInterface(object):
                 self.benchmark_continuous(func, gpu_args, instance.threads, instance.grid, result, duration, instance.params)
 
         except Exception as e:
+            util.raise_if_interrupt(e)  # Ctrl-C stops tuning instead of failing this configuration
             # some launches may fail because too many registers are required
             # to run the kernel given the current thread block size
             # the desired behavior is to simply skip over this configuration
@@ -445,7 +464,8 @@ class DeviceInterface(object):
             answer = [np.array(a) if util.is_julia_array(a) else a for a in util.possible_julia_vector_to_list(answer)]
         for i, arg in enumerate(instance.arguments):
             if util.is_julia_array(arg) and isinstance(answer[i], np.ndarray):
-                instance.arguments[i] = np.array(arg, dtype=answer[i].dtype)
+                from kernel_tuner.backends.julia import to_numpy  # converts in Julia, also e.g. BFloat16 arrays
+                instance.arguments[i] = to_numpy(arg, answer[i].dtype)
 
         # if not using custom verify function, check if the length is the same
         if answer:
@@ -568,6 +588,7 @@ class DeviceInterface(object):
                     last_benchmark_time = 1000 * (time.perf_counter() - start_benchmark)
 
             except Exception as e:
+                util.raise_if_interrupt(e)  # Ctrl-C stops tuning instead of failing this configuration
                 # dump kernel sources to temp file
                 temp_filenames = instance.prepare_temp_files_for_error_msg()
                 print("Error while compiling or benchmarking, see source files: " + " ".join(temp_filenames))
@@ -630,6 +651,7 @@ class DeviceInterface(object):
             else:
                 func = self.dev.load(instance, build.result)
         except Exception as e:
+            util.raise_if_interrupt(e)  # Ctrl-C stops tuning instead of failing this configuration
             # compiles may fail because certain kernel configurations use too
             # much shared memory for example, the desired behavior is to simply
             # skip over this configuration and try the next one
@@ -714,6 +736,14 @@ class DeviceInterface(object):
         # Preprocess GPU arguments. Require for handling `Tunable` arguments
         arguments = _preprocess_gpu_arguments(kernel_options.arguments, params)
 
+        # Julia kernels (KernelAbstractions) are launched with the number of work items the problem needs,
+        # instead of whole thread blocks, so that the work items beyond it are skipped as in KernelAbstractions
+        ndrange = None
+        if kernel_source.lang.upper() == "JULIA":
+            ndrange = util.get_ndrange(
+                kernel_options.problem_size, grid_div, params, kernel_options.block_size_names
+            )
+
         # collect everything we know about this instance and return it
         return KernelInstance(
             name=name,
@@ -725,6 +755,7 @@ class DeviceInterface(object):
             grid=grid,
             params=params,
             arguments=arguments,
+            ndrange=ndrange,
         )
 
     def get_environment(self):
@@ -772,6 +803,7 @@ class DeviceInterface(object):
         try:
             self.run_kernel_bench(func, gpu_args, instance.threads, instance.grid, stream=None, params=instance.params)
         except Exception as e:
+            util.raise_if_interrupt(e)  # Ctrl-C stops tuning instead of failing this configuration
             if "too many resources requested for launch" in str(e) or "OUT_OF_RESOURCES" in str(e):
                 logging.debug("ignoring runtime failure due to too many resources required")
                 return False
@@ -801,7 +833,14 @@ class DeviceInterface(object):
             cp = _get_cupy()
             cupy_ndarray = (cp.ndarray,) if cp is not None else ()
             if isinstance(arg, (np.ndarray,) + cupy_ndarray) or util.is_julia_array(arg):
-                result_host.append(np.zeros_like(arg))
+                if util.is_julia_array(arg):
+                    # np.zeros_like on a wrapped Julia array is very slow (element-wise), and NumPy has no dtype
+                    # for some Julia element types (e.g. BFloat16, which is then copied back as float32)
+                    from kernel_tuner.backends.julia import zeros_like
+
+                    result_host.append(zeros_like(arg))
+                else:
+                    result_host.append(np.zeros_like(arg))
                 self.dev.memcpy_dtoh(result_host[-1], gpu_args[i])
             elif isinstance(arg, torch.Tensor):
                 result = torch.empty(arg.shape, dtype=arg.dtype, device="cpu")
@@ -957,6 +996,7 @@ def _default_verify_function(instance, answer, result_host, atol, verbose):
                 diff = lib.abs(expected - result)
                 indices = lib.where(diff > atol)
                 print(diff[indices])
+                print(indices)
             correct = correct and output_test
 
     if not correct:
