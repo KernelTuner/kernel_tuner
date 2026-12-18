@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Autotune a cuTile vector add kernel with the Kernel Tuner autotune decorator.
 
-The decorated kernel is launched like ct.launch, but with kernel.launch(stream, grid, args). The tuning key is a
-function of the kernel arguments, here the length of the vectors.
+The decorated kernel is launched like ct.launch, but with kernel.launch(stream, grid, args). The kernel takes no
+vector size, so the tuning key is the shape of the array c.
 
 The tuning results are stored in wisdom files in the directory "wisdom", in the format of Kernel Launcher. When the
 example runs again, the kernel is not tuned again, but the best configuration from the wisdom file is launched.
@@ -16,7 +16,7 @@ from kernel_tuner import autotune
 
 @autotune(
     tune_params={"tile_size": [128, 256, 512, 1024, 2048]},
-    key=lambda c, a, b: c.shape[0],
+    key=["c"],  # the shape of c, cuTile kernels take no vector size
     wisdom="wisdom",
 )
 @ct.kernel

@@ -127,6 +127,10 @@ def _plain_kernel(a):
     return a * x  # noqa: F821, x is a tunable parameter
 
 
+def _plain_vector_kernel(c, a, n):
+    return c, a, n * x  # noqa: F821, x is a tunable parameter
+
+
 def _grid_of_meta(meta):
     return (meta["n"] // meta["block_size_x"],)
 
@@ -232,6 +236,42 @@ def test_autotune_rejects_unknown_options():
     with pytest.raises(TypeError, match="iteration"):
         autotune({"x": [1]}, iteration=10)
     autotune({"x": [1]}, iterations=10, strategy="random_sample", strategy_options={"max_fevals": 5}, verify=None)
+
+
+def test_tuning_key():
+    """The key contains the values of the arguments named in key, the shapes of arrays, and the dtypes of arrays."""
+    import numpy as np
+
+    kernel = autotune({"x": [1]}, key=["c", "n"], call_function=_recording_call_function)(_plain_vector_kernel)
+
+    def key(c, a, n):
+        return kernel._tuning_key((c, a, n), {}, _Launch())
+
+    vector = np.zeros(1024, dtype=np.float32)
+    assert key(vector, vector, 1024) == ((1024,), 1024, "float32", "float32")
+    # arrays with the same shape and dtype give the same key, other shapes and dtypes do not
+    assert key(np.ones(1024, dtype=np.float32), vector.copy(), 1024) == key(vector, vector, 1024)
+    assert key(np.zeros((32, 32), dtype=np.float32), vector, 1024)[0] == (32, 32)
+    assert key(vector.astype(np.float16), vector, 1024) != key(vector, vector, 1024)
+    assert key(vector, vector, 2048) != key(vector, vector, 1024)
+    # NumPy scalars are part of the key by their value, also when passed by name
+    assert kernel._tuning_key((vector, vector), {"n": np.int32(7)}, _Launch())[1] == 7
+
+
+def test_key_must_name_kernel_arguments():
+    """The names in key are checked when the decorator is applied, key cannot be a function."""
+
+    def decorate(key):
+        return autotune({"x": [1]}, key=key, call_function=_recording_call_function)(_plain_vector_kernel)
+
+    with pytest.raises(ValueError, match="'N'"):
+        decorate(["N"])
+    with pytest.raises(ValueError, match="tunable parameters"):
+        decorate(["x"])
+    with pytest.raises(TypeError):
+        decorate(lambda c, a, n: n)
+    with pytest.raises(TypeError):
+        decorate("n")
 
 
 def test_autotune_needs_call_function_for_unknown_dsls():
@@ -401,6 +441,45 @@ def test_autotune_wisdom(tmp_path, monkeypatch):
     new_kernel = fresh_kernel(module, wisdom=tmp_path)
     monkeypatch.setattr(new_kernel, "_tune", no_tuning)
     launch_and_check(module, new_kernel, 5000)
+    assert new_kernel.best_configs == kernel.best_configs
+
+
+@skip_if_no_torch
+def test_autotune_wisdom_shapes(tmp_path, monkeypatch):
+    """Arrays of different shapes in key are tuned separately, and stored as separate keys in the wisdom file."""
+    import torch
+
+    module = kernel_module("torch")
+    options = {**module.AUTOTUNE, "key": ["c"], "wisdom": tmp_path}
+    kernel = autotune(**options)(module.scale.kernel)
+
+    def launch(kernel, n):
+        a = torch.randn(n, device="cuda")
+        c = torch.zeros_like(a)
+        kernel(c, a, n)
+        torch.cuda.synchronize()
+        assert torch.allclose(c, 3 * a)
+
+    for n, tuning_runs in ((1000, 1), (2000, 2), (1000, 2)):
+        launch(kernel, n)
+        assert len(kernel.tuning_results) == tuning_runs
+    assert [key[0] for key in kernel.best_configs] == [(1000,), (2000,)]
+
+    records = wisdom.read_wisdom(wisdom.wisdom_file(tmp_path, "scale"), list(kernel.tune_params))
+    assert sorted({(tuple(record["key"][0]), tuple(record["problem_size"])) for record in records}) == [
+        ((1000,), (1000,)),
+        ((2000,), (2000,)),
+    ]
+    assert len(records) == 2 * len(kernel.tune_params["factor"])
+
+    # a new kernel object launches both shapes with the configurations in the wisdom file
+    def no_tuning(*args, **kwargs):
+        raise AssertionError("the kernel is tuned although the wisdom file has results")
+
+    new_kernel = autotune(**options)(module.scale.kernel)
+    monkeypatch.setattr(new_kernel, "_tune", no_tuning)
+    launch(new_kernel, 1000)
+    launch(new_kernel, 2000)
     assert new_kernel.best_configs == kernel.best_configs
 
 

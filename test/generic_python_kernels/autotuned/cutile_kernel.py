@@ -3,7 +3,7 @@ import torch
 
 from kernel_tuner import autotune
 
-AUTOTUNE = dict(tune_params={"block_size_x": [128, 256]}, key=lambda c, a, b: (c.shape[0],))
+AUTOTUNE = dict(tune_params={"block_size_x": [128, 256]}, key=["c"])
 
 
 @autotune(**AUTOTUNE)

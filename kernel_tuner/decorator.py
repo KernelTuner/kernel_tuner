@@ -103,6 +103,19 @@ def _expected_like(value, argument):
     return value
 
 
+def _key_value(value):
+    """Return the value of a kernel argument in the tuning key: the shape for arrays, otherwise the value itself.
+
+    Arrays are hashed by identity, so arrays of the same shape would otherwise be different keys.
+    """
+    shape = getattr(value, "shape", None)
+    if shape is None:
+        return value
+    if len(shape) == 0:  # NumPy scalars and 0-dimensional arrays
+        return value.item() if hasattr(value, "item") else value
+    return tuple(int(size) for size in shape)
+
+
 def _dtype_name(dtype):
     """Return a short name for the data type of an array, Warp uses classes as data types."""
     return dtype.__name__ if isinstance(dtype, type) else str(dtype)
@@ -279,6 +292,7 @@ class AutotunedKernel:
 
         # arguments of the kernel that the user passes, the tunable parameters are passed by Kernel Tuner
         self.argument_names = [name for name in self.signature if name not in tune_params]
+        self._check_key()
         self._dispatch = {}
         self._lock = threading.Lock()
         self.tuning_results = {}  # tuning key -> results of tune_kernel
@@ -341,18 +355,29 @@ class AutotunedKernel:
 
     # tuning and dispatch ---------------------------------------------------------------------------------------
 
+    def _check_key(self):
+        """Check that key is a list with names of kernel arguments."""
+        if self.key is None:
+            return
+        if not isinstance(self.key, (list, tuple)) or not all(isinstance(name, str) for name in self.key):
+            raise TypeError(f"key must be a list with names of kernel arguments, got {self.key!r}")
+        unknown = [name for name in self.key if name not in self.argument_names]
+        if unknown:
+            raise ValueError(
+                f"key contains {unknown}, which are not arguments of {self.name}, the arguments are "
+                f"{self.argument_names} (tunable parameters cannot be part of the key)"
+            )
+
     def _tuning_key(self, args, kwargs, spec):
         """Return the tuning key of a launch.
 
-        The key contains the values of the arguments named in key, the data types of all arrays, and the arguments
-        of TileLang kernel factories.
+        The key contains the values of the arguments named in key (the shapes of arrays), the data types of all
+        arrays, and the arguments of TileLang kernel factories.
         """
-        if callable(self.key):
-            return (self.key(*args, **kwargs), *spec.key())
         key = []
         if self.key:
             named = _named_arguments(self.argument_names, args, kwargs, spec)
-            key.extend(named.get(name) for name in self.key)
+            key.extend(_key_value(named.get(name)) for name in self.key)
         key.extend(_dtype_name(arg.dtype) for arg in (*args, *kwargs.values()) if hasattr(arg, "dtype"))
         return (*key, *spec.key())
 
@@ -545,10 +570,10 @@ def autotune(tune_params=None, *, configs=None, restrictions=None, key=None, gri
     :param restrictions: Restrictions on the tunable parameters, as in tune_kernel.
     :type restrictions: list(str) or callable
 
-    :param key: The names of the kernel arguments whose values are part of the tuning key, or a function of the
-        kernel arguments that returns the key. The data types of the array arguments are always part of the key.
-        When the kernel is launched with a new key, the kernel is tuned again.
-    :type key: list(str) or callable
+    :param key: The names of the kernel arguments whose values are part of the tuning key, for arrays their
+        shapes. The data types of the array arguments are always part of the key. When the kernel is launched with
+        a new key, the kernel is tuned again.
+    :type key: list(str)
 
     :param grid: The grid dimensions, or a function of a dictionary with the kernel arguments and tunable
         parameters that returns the grid dimensions. Overrides the grid of the launch.

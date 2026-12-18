@@ -205,11 +205,11 @@ launched. Later launches with the same key launch the best configuration directl
 
     vector_add[lambda meta: (triton.cdiv(n, meta["block_size_x"]),)](c, a, b, n)
 
-The tuning key consists of the values of the arguments named in ``key`` and the data types of all array
-arguments, ``key`` can also be a function of the kernel arguments. Instead of ``tune_params``, you can pass a list
-of configurations with ``configs``, as dictionaries or ``triton.Config`` objects, and only these configurations
-are benchmarked. The search strategy is ``brute_force`` by default, other options of ``tune_kernel``, such as
-``strategy``, ``restrictions``, ``iterations``, and ``parallel_compile``, are passed on to ``tune_kernel``.
+The tuning key consists of the values of the arguments named in ``key``, the shapes for arrays, and the data types
+of all array arguments. Instead of ``tune_params``, you can pass a list of configurations with ``configs``, as
+dictionaries or ``triton.Config`` objects, and only these configurations are benchmarked. The search strategy is
+``brute_force`` by default, other options of ``tune_kernel``, such as ``strategy``, ``restrictions``,
+``iterations``, and ``parallel_compile``, are passed on to ``tune_kernel``.
 
 The kernel is launched with the launch syntax of its DSL. The grid and thread block dimensions can be functions of
 a dictionary with the kernel arguments by name and the tunable parameters, as in Triton. In DSLs where the thread
