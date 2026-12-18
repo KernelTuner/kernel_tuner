@@ -289,6 +289,11 @@ class DeviceInterface(object):
         else:
             self.dev.run_kernel(func, gpu_args, threads, grid)
 
+    def shutdown(self):
+        """Release what the backend holds until tuning finishes, and undo the changes it made to the process."""
+        if hasattr(self.dev, "shutdown"):
+            self.dev.shutdown()
+
     def benchmark_prologue(self, func, gpu_args, threads, grid, result, params=None):
         """Benchmark prologue one kernel execution per PrologueObserver."""
         for obs in self.prologue_observers:

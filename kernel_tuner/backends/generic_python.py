@@ -62,7 +62,8 @@ class GenericPythonFunctions(GPUBackend):
             raise ImportError("Unable to import Torch")
 
         # make the requested device the current device: the DSLs launch kernels on the current device, and
-        # PyTorch creates streams, events, and tensors on it
+        # PyTorch creates streams, events, and tensors on it. shutdown() makes the previous device current again.
+        self._previous_device = torch.cuda.current_device()
         torch.cuda.set_device(device)
         self.device_id = torch.cuda.current_device()
         self.device_properties = torch.cuda.get_device_properties(self.device_id)
@@ -191,6 +192,11 @@ class GenericPythonFunctions(GPUBackend):
             pool, self._build_pool = self._build_pool, None
         if pool is not None:
             pool.shutdown()
+
+    def shutdown(self):
+        """Stop the worker processes started by build(), and make the device that was current before current again."""
+        self.shutdown_build_processes()
+        torch.cuda.set_device(self._previous_device)
 
     def load(self, kernel_instance, build_result, gpu_args=None):
         """Return the kernel function compiled by build(), or compile it now if build() did not.

@@ -41,6 +41,10 @@ class SequentialRunner(Runner):
         # move data to the GPU
         self.gpu_args = self.dev.ready_argument_list(kernel_options.arguments)
 
+    def shutdown(self):
+        """Signal to the device interface that tuning has finished."""
+        self.dev.shutdown()
+
     def get_device_info(self):
         """ Return the backend used by this runner. """
         return self.dev

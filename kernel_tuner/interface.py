@@ -826,62 +826,68 @@ def tune_kernel(
 
         runner = SequentialRunner(kernelsource, kernel_options, device_options, iterations, observers)
 
-    # the user-specified function may or may not have an optional atol argument;
-    # we normalize it so that it always accepts atol.
-    tuning_options.verify = util.normalize_verify_function(tuning_options.verify)
+    # shut down the runner when tuning finishes, also when it raises an exception
+    try:
+        # the user-specified function may or may not have an optional atol argument;
+        # we normalize it so that it always accepts atol.
+        tuning_options.verify = util.normalize_verify_function(tuning_options.verify)
 
-    def preprocess_cache(filepath):
-        if isinstance(filepath, Path):
-            filepath = str(filepath.resolve())
-        if filepath[-5:] != ".json" and filepath[-8:] != ".json.gz":
-            filepath += ".json"
-        return filepath
+        def preprocess_cache(filepath):
+            if isinstance(filepath, Path):
+                filepath = str(filepath.resolve())
+            if filepath[-5:] != ".json" and filepath[-8:] != ".json.gz":
+                filepath += ".json"
+            return filepath
 
-    # process cache
-    if cache:
-        cache = preprocess_cache(cache)
-        tuning_options.cachefile = cache
-        tuning_options.cache = util.process_cache(cache, kernel_options, tuning_options, runner)
-    else:
-        tuning_options.cachefile = None
-        tuning_options.cache = {}
+        # process cache
+        if cache:
+            cache = preprocess_cache(cache)
+            tuning_options.cachefile = cache
+            tuning_options.cache = util.process_cache(cache, kernel_options, tuning_options, runner)
+        else:
+            tuning_options.cachefile = None
+            tuning_options.cache = {}
 
-    # create search space
-    tuning_options.restrictions_unmodified = deepcopy(restrictions)
-    device_info = runner.get_device_info()
-    searchspace = Searchspace(tune_params, restrictions, device_info.max_threads, **searchspace_construction_options)
+        # create search space
+        tuning_options.restrictions_unmodified = deepcopy(restrictions)
+        device_info = runner.get_device_info()
+        searchspace = Searchspace(
+            tune_params, restrictions, device_info.max_threads, **searchspace_construction_options
+        )
 
-    restrictions = searchspace._modified_restrictions
-    tuning_options.restrictions = restrictions
+        restrictions = searchspace._modified_restrictions
+        tuning_options.restrictions = restrictions
 
-    if verbose:
-        print(f"Searchspace has {searchspace.size} configurations after restrictions.")
+        if verbose:
+            print(f"Searchspace has {searchspace.size} configurations after restrictions.")
 
-    # register the times and raise an exception if the budget is exceeded
-    startup_time = perf_counter() - start_overhead_time
+        # register the times and raise an exception if the budget is exceeded
+        startup_time = perf_counter() - start_overhead_time
 
-    if time_limit is not None:
-        if startup_time > time_limit:
-            raise RuntimeError(
-                f"The startup time of the tuning process ({startup_time} seconds) has exceeded the time limit ({time_limit} seconds). "
-                "Please increase the time limit or decrease the size of the search space."
+        if time_limit is not None:
+            if startup_time > time_limit:
+                raise RuntimeError(
+                    f"The startup time of the tuning process ({startup_time} seconds) has exceeded the time limit "
+                    f"({time_limit} seconds). "
+                    "Please increase the time limit or decrease the size of the search space."
+                )
+
+            time_limit -= startup_time
+
+        if max_fevals is None or max_fevals > searchspace.size:
+            logging.info(
+                f"evaluation limit has been adjusted from {max_fevals} to {searchspace.size} (search space size)"
             )
+            max_fevals = searchspace.size
 
-        time_limit -= startup_time
+        # Create the budget
+        tuning_options["budget"] = util.TuningBudget(time_limit, max_fevals)
 
-    if max_fevals is None or max_fevals > searchspace.size:
-        logging.info(f"evaluation limit has been adjusted from {max_fevals} to {searchspace.size} (search space size)")
-        max_fevals = searchspace.size
-
-    # Create the budget
-    tuning_options["budget"] = util.TuningBudget(time_limit, max_fevals)
-
-    # call the strategy to execute the tuning process
-    results = strategy.tune(searchspace, runner, tuning_options)
-    env = runner.get_environment(tuning_options)
-
-    # Shut down the runner
-    runner.shutdown()
+        # call the strategy to execute the tuning process
+        results = strategy.tune(searchspace, runner, tuning_options)
+        env = runner.get_environment(tuning_options)
+    finally:
+        runner.shutdown()
 
     # finished iterating over search space
     if results:  # checks if results is not empty
@@ -1048,66 +1054,69 @@ def run_kernel(
     # detect language and create the right device function interface
     dev = core.DeviceInterface(kernelsource, iterations=1, **device_options)
 
-    # Preprocess GPU arguments. Require for handling `Tunable` arguments
-    arguments = dev.preprocess_gpu_arguments(arguments, params)
-
-    # move data to the GPU
-    gpu_args = dev.ready_argument_list(arguments)
-
-    instance = None
     try:
-        # create kernel instance
-        instance = dev.create_kernel_instance(kernelsource, kernel_options, params, False)
-        if instance is None:
-            raise RuntimeError("cannot create kernel instance, too many threads per block")
+        # Preprocess GPU arguments. Require for handling `Tunable` arguments
+        arguments = dev.preprocess_gpu_arguments(arguments, params)
 
-        # see if the kernel arguments have correct type
-        util.check_argument_list(instance.name, instance.kernel_string, arguments, lang=lang)
+        # move data to the GPU
+        gpu_args = dev.ready_argument_list(arguments)
 
-        # compile the kernel (Generic Python kernels need the arguments to compile)
-        func = dev.compile_kernel(instance, False, gpu_args)
-        if func is None:
-            raise RuntimeError("cannot compile kernel, too much shared memory used")
+        instance = None
+        try:
+            # create kernel instance
+            instance = dev.create_kernel_instance(kernelsource, kernel_options, params, False)
+            if instance is None:
+                raise RuntimeError("cannot create kernel instance, too many threads per block")
 
-        # add shared memory arguments to compiled module
-        if smem_args is not None:
-            dev.copy_shared_memory_args(util.get_smem_args(smem_args, params))
-        # add constant memory arguments to compiled module
-        if cmem_args is not None:
-            dev.copy_constant_memory_args(cmem_args)
-        # add texture memory arguments to compiled module
-        if texmem_args is not None:
-            dev.copy_texture_memory_args(texmem_args)
+            # see if the kernel arguments have correct type
+            util.check_argument_list(instance.name, instance.kernel_string, arguments, lang=lang)
+
+            # compile the kernel (Generic Python kernels need the arguments to compile)
+            func = dev.compile_kernel(instance, False, gpu_args)
+            if func is None:
+                raise RuntimeError("cannot compile kernel, too much shared memory used")
+
+            # add shared memory arguments to compiled module
+            if smem_args is not None:
+                dev.copy_shared_memory_args(util.get_smem_args(smem_args, params))
+            # add constant memory arguments to compiled module
+            if cmem_args is not None:
+                dev.copy_constant_memory_args(cmem_args)
+            # add texture memory arguments to compiled module
+            if texmem_args is not None:
+                dev.copy_texture_memory_args(texmem_args)
+        finally:
+            # delete temp files
+            if instance is not None:
+                instance.delete_temp_files()
+
+        # run the kernel
+        if not dev.run_kernel(func, gpu_args, instance):
+            raise RuntimeError("runtime error occured, too many resources requested")
+
+
+
+        # copy data in GPU memory back to the host
+        results = []
+        if instance.kernel_source.lang == Language.GENERIC_PYTHON:
+            for arg in gpu_args:
+                if isinstance(arg, torch.Tensor):
+                    results.append(arg.cpu())
+                else:
+                    results.append(arg)
+        else:
+            for i, arg in enumerate(arguments):
+                if numpy.isscalar(arg):
+                    results.append(arg)
+                elif isinstance(arg, torch.Tensor):
+                    results.append(torch.empty(arg.shape, dtype=arg.dtype, device="cpu"))
+                    dev.memcpy_dtoh(results[-1], gpu_args[i])
+                else:
+                    results.append(numpy.zeros_like(arg))
+                    dev.memcpy_dtoh(results[-1], gpu_args[i])
     finally:
-        # delete temp files
-        if instance is not None:
-            instance.delete_temp_files()
-
-    # run the kernel
-    if not dev.run_kernel(func, gpu_args, instance):
-        raise RuntimeError("runtime error occured, too many resources requested")
-
-
-
-    # copy data in GPU memory back to the host
-    results = []
-    if instance.kernel_source.lang == Language.GENERIC_PYTHON:
-        for arg in gpu_args:
-            if isinstance(arg, torch.Tensor):
-                results.append(arg.cpu())
-            else:
-                results.append(arg)
-    else:
-        for i, arg in enumerate(arguments):
-            if numpy.isscalar(arg):
-                results.append(arg)
-            elif isinstance(arg, torch.Tensor):
-                results.append(torch.empty(arg.shape, dtype=arg.dtype, device="cpu"))
-                dev.memcpy_dtoh(results[-1], gpu_args[i])
-            else:
-                results.append(numpy.zeros_like(arg))
-                dev.memcpy_dtoh(results[-1], gpu_args[i])
-
+        # undo the changes the backend made to the process, such as the current device
+        dev.shutdown()
 
     return results
 

@@ -47,11 +47,6 @@ class ParallelCompileRunner(SequentialRunner):
         if hasattr(self.dev.dev, "build_processes"):
             self.dev.dev.build_processes = num_workers or min(self.num_workers, DEFAULT_MAX_BUILD_PROCESSES)
 
-    def shutdown(self):
-        """Stop the worker processes that the backend may have started to compile kernels."""
-        if hasattr(self.dev.dev, "shutdown_build_processes"):
-            self.dev.dev.shutdown_build_processes()
-
     def run(self, parameter_space, tuning_options):
         """Compile the configurations in parameter_space in parallel, and benchmark them one after the other.
 

@@ -164,6 +164,77 @@ def test_device_argument():
         torch.cuda.set_device(current)
 
 
+@pytest.fixture
+def two_gpus():
+    """Start on device 0 with two GPUs, and make the device that was current before current again afterwards."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    previous = torch.cuda.current_device()
+    torch.cuda.set_device(0)
+    yield
+    torch.cuda.set_device(previous)
+
+
+def _tune_mock_kernel(**options):
+    from kernel_tuner import tune_kernel
+
+    ks_args = [42, torch.zeros(12, device="cuda")]
+    return tune_kernel("mock_kernel", KS_FILE, 1, ks_args, {"mock_param": [64, 128]}, lang="generic_python",
+                       call_function=call_mock, quiet=True, **options)
+
+
+@skip_if_no_torch
+def test_shutdown_restores_device(two_gpus):
+    """The backend makes the requested device current, and the previous device current again when it shuts down."""
+    ks, _, _ = get_context()
+    dev = DeviceInterface(ks, device=1)
+    assert torch.cuda.current_device() == 1
+    dev.shutdown()
+    assert torch.cuda.current_device() == 0
+
+
+@skip_if_no_torch
+def test_tune_and_run_kernel_restore_device(two_gpus):
+    """tune_kernel and run_kernel on another device leave the current device unchanged, also after an error."""
+    from kernel_tuner import run_kernel
+
+    results, env = _tune_mock_kernel(device=1)
+    assert env["device_name"] == torch.cuda.get_device_name(1)
+    assert torch.cuda.current_device() == 0
+
+    _tune_mock_kernel(device=1, parallel_compile=2)
+    assert torch.cuda.current_device() == 0
+
+    run_kernel("mock_kernel", KS_FILE, 1, [42, torch.zeros(12, device="cuda")], {"mock_param": 64},
+               lang="generic_python", call_function=call_mock, device=1)
+    assert torch.cuda.current_device() == 0
+
+    # mock_kernel does not write b, so the outputs do not match the expected outputs
+    with pytest.raises(RuntimeError, match="verification failed"):
+        _tune_mock_kernel(device=1, answer=[None, torch.ones(12)])
+    assert torch.cuda.current_device() == 0
+
+
+@skip_if_no_torch
+def test_backend_shuts_down_when_tuning_fails(monkeypatch):
+    """The backend shuts down when tuning raises an exception, to restore the device and stop worker processes."""
+    from kernel_tuner.backends.generic_python import GenericPythonFunctions
+
+    shutdowns = []
+    original_shutdown = GenericPythonFunctions.shutdown
+
+    def recording_shutdown(self):
+        shutdowns.append(self)
+        original_shutdown(self)
+
+    monkeypatch.setattr(GenericPythonFunctions, "shutdown", recording_shutdown)
+    _tune_mock_kernel()
+    assert len(shutdowns) == 1
+    with pytest.raises(RuntimeError, match="verification failed"):
+        _tune_mock_kernel(answer=[None, torch.ones(12)])
+    assert len(shutdowns) == 2
+
+
 @skip_if_no_torch
 def test_start_event_excludes_launch_time():
     import time
