@@ -106,6 +106,18 @@ default_transfer_options = dict(
         "larger than the number of sources all sources are used, and j wraps around. If None, all sources are used",
         None,
     ),
+    truncate_sources=(
+        "intended for studying incomplete sources: use only the first this many configurations of each source, in "
+        "the order in which they are stored (for a cache file, the order in which they were evaluated). If None, "
+        "all configurations are used",
+        None,
+    ),
+    subsample_sources=(
+        "intended for studying incomplete sources: use only this many configurations of each source, drawn "
+        "uniformly at random for every tuning session (after truncate_sources, if set). If None, all "
+        "configurations are used",
+        None,
+    ),
     shuffle_sources=(
         "intended for studying sources that are unrelated to the target: when set to a whole number, the objective "
         "values of each source are randomly re-assigned to its configurations, with this number as the seed. If "
@@ -228,10 +240,24 @@ def _cache_identity(path) -> str:
     return path
 
 
+def _same_session(path, own_identity: str) -> bool:
+    """Whether a source is the cache file of the current session or derived from it.
+
+    Derived files are files in the folder of the cache file, or a folder below it, that are named after it with an
+    additional suffix: for the cache file ``A100.json`` for example ``A100.part1.json`` or ``traces/A100.trace0.json``.
+    """
+    identity = _cache_identity(path)
+    if identity == own_identity:
+        return True
+    own = Path(own_identity)
+    return Path(identity).name.startswith(own.name + ".") and own.parent in Path(identity).parents
+
+
 def resolve_sources(sources, cachefile=None) -> list:
     """Resolve the transfer sources to a list: expands placeholders and wildcards, and leaves out the current session.
 
     :param sources: a source or list of sources, see ``load_source``. Paths may contain wildcards and ``{cache_dir}``.
+        The cache file of the current session and files derived from it (see ``_same_session``) are left out.
     :param cachefile: the path to the cache file of the current session, if any.
 
     :returns: the list of sources, where paths are strings.
@@ -252,8 +278,8 @@ def resolve_sources(sources, cachefile=None) -> list:
             path = path.replace("{cache_dir}", str(Path(cachefile).resolve().parent))
         paths = sorted(glob.glob(path)) if glob.has_magic(path) else [path]
         for path in paths:
-            if own_identity is not None and _cache_identity(path) == own_identity:
-                logging.info("transfer source %s is the cache file of the current session and is left out", path)
+            if own_identity is not None and _same_session(path, own_identity):
+                logging.info("transfer source %s is (derived from) the cache file of this session, left out", path)
                 continue
             if path not in resolved:
                 resolved.append(path)
@@ -348,6 +374,19 @@ class TransferWarmStart:
         # load the sources and restrict them to the configurations of the target search space
         param_names = list(searchspace.tune_params.keys())
         archives = [load_source(source, param_names, objective) for source in sources]
+        for option in ("truncate_sources", "subsample_sources"):
+            size = self.options[option]
+            if size is not None and (isinstance(size, bool) or int(size) != size or size < 1):
+                raise ValueError(f"transfer_options: {option} must be a whole number of at least 1, or None")
+        if self.options["truncate_sources"] is not None:
+            archives = [dict(itertools.islice(a.items(), int(self.options["truncate_sources"]))) for a in archives]
+        if self.options["subsample_sources"] is not None:
+            rng = np.random.default_rng()
+            for i, archive in enumerate(archives):
+                size = int(self.options["subsample_sources"])
+                if size < len(archive):
+                    items = list(archive.items())
+                    archives[i] = dict(items[j] for j in sorted(rng.choice(len(items), size=size, replace=False)))
         shuffle_seed = self.options["shuffle_sources"]
         if shuffle_seed is not None and shuffle_seed is not False:
             for i, archive in enumerate(archives):

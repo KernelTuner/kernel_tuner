@@ -492,6 +492,45 @@ def test_source_subset_and_shuffle():
     assert np.array_equal(np.sort(shuffled._cost, axis=1), np.sort(plain._cost, axis=1))
 
 
+def test_incomplete_sources(tmp_path):
+    searchspace = make_searchspace()
+    sources = [make_source(searchspace, lambda x, y: x + y), make_source(searchspace, lambda x, y: 10 - x + y)]
+    size = len(searchspace.list)
+
+    # the first configurations of each source, in the order in which they are stored
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(truncate_sources=4))
+    first = {config_key(c) for c in searchspace.list[:4]}
+    assert {config_key(c) for c in transfer.candidates} == first
+    assert np.isfinite(transfer._cost).sum() == 2 * 4
+
+    # a random subsample per source, different between sessions
+    subsamples = []
+    for _ in range(5):
+        transfer = TransferWarmStart(sources, searchspace, "time", options=dict(subsample_sources=5))
+        assert (np.isfinite(transfer._cost).sum(axis=1) == 5).all()
+        assert 5 <= len(transfer.candidates) <= 10
+        subsamples.append(tuple(transfer.candidates))
+        evaluated = run_phase(transfer, sources[0])
+        assert len(evaluated) > 0
+    assert len(set(subsamples)) > 1
+    # more than there is uses everything
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(subsample_sources=10 * size))
+    assert len(transfer.candidates) == size
+    for option in ("truncate_sources", "subsample_sources"):
+        for invalid in (0, 2.5, True):
+            with pytest.raises(ValueError):
+                TransferWarmStart(sources, searchspace, "time", options={option: invalid})
+
+    # files derived from the cache file of the session are left out, as is the cache file itself
+    from kernel_tuner.transfer import resolve_sources
+
+    (tmp_path / "traces").mkdir()
+    for name in ("A.json", "B.json", "traces/A.trace0.json", "traces/B.trace0.json", "traces/AB.trace0.json"):
+        (tmp_path / name).write_text("{}")
+    resolved = resolve_sources(["{cache_dir}/*.json", "{cache_dir}/traces/*.json"], tmp_path / "A.json")
+    assert [Path(r).name for r in resolved] == ["B.json", "AB.trace0.json", "B.trace0.json"]
+
+
 def test_selection_alternatives():
     searchspace = make_searchspace()
     # three sources: two that prefer a small x and one that prefers a large x; y matters little
