@@ -531,6 +531,37 @@ def test_incomplete_sources(tmp_path):
     assert [Path(r).name for r in resolved] == ["B.json", "AB.trace0.json", "B.trace0.json"]
 
 
+def test_gaussian_copula_selection():
+    searchspace = make_searchspace(num_x=20, num_y=10)
+    # both sources are best for small x and large y, with a little disagreement
+    sources = [
+        make_source(searchspace, lambda x, y: x - y + 20),
+        make_source(searchspace, lambda x, y: 1.5 * x - y + 20 if (x, y) != (1, 10) else None),
+    ]
+    np.random.seed(0)
+    transfer = TransferWarmStart(sources, searchspace, "time", options=dict(selection="gaussian_copula"))
+    evaluated = run_phase(transfer, sources[0], max_evaluations=20)
+    assert len(evaluated) == 20
+    assert len(set(evaluated)) == 20
+    assert all(searchspace.is_param_config_valid(c) for c in evaluated)
+    # the samples come from the region of the best configurations of the sources
+    xs, ys = np.array(evaluated).T
+    assert xs.mean() < 8 and ys.mean() > 5
+    costs = [sources[0][config_key(c)] for c in evaluated]
+    assert np.mean(costs) < np.mean(list(sources[0].values())) - 3
+    # different samples in another session, and a narrower quantile concentrates the samples
+    np.random.seed(1)
+    other = TransferWarmStart(sources, searchspace, "time", options=dict(selection="gaussian_copula"))
+    assert run_phase(other, sources[0], max_evaluations=20) != evaluated
+    narrow = TransferWarmStart(
+        sources, searchspace, "time", options=dict(selection="gaussian_copula", copula_quantile=0.05)
+    )
+    narrow_costs = [sources[0][config_key(c)] for c in run_phase(narrow, sources[0], max_evaluations=8)]
+    assert np.mean(narrow_costs) < np.mean(costs)
+    with pytest.raises(ValueError):
+        TransferWarmStart(sources, searchspace, "time", options=dict(selection="gaussian_copula", copula_quantile=0))
+
+
 def test_selection_alternatives():
     searchspace = make_searchspace()
     # three sources: two that prefer a small x and one that prefers a large x; y matters little

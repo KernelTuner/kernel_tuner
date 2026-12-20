@@ -91,14 +91,20 @@ default_transfer_options = dict(
         "start. The others are simple alternatives without re-weighting, intended for comparison: 'random' "
         "(random configurations, the sources are not used), 'nearest_source' (the best configurations of one "
         "source, see nearest_source), 'most_portable' (the configurations with the highest harmonic mean of the "
-        "efficiency over the sources), and 'top_per_source' (the best configuration of each source, then the "
-        "second best of each source, and so on)",
+        "efficiency over the sources), 'top_per_source' (the best configuration of each source, then the "
+        "second best of each source, and so on), and 'gaussian_copula' (configurations sampled from a Gaussian "
+        "copula that is fitted to the best configurations of the sources, see copula_quantile)",
         "portfolio",
     ),
     nearest_source=(
         "the source used by selection='nearest_source': its position in transfer_sources, or (part of) its file "
         "name. If None, the source with the highest mean rank correlation to the other sources is used",
         None,
+    ),
+    copula_quantile=(
+        "the fraction of the valid configurations of each source, counted from the best, that the Gaussian copula "
+        "of selection='gaussian_copula' is fitted to",
+        0.3,
     ),
     source_subset=(
         "use only part of the sources, intended for studying the effect of the number of sources: [n, j] uses the "
@@ -126,7 +132,7 @@ default_transfer_options = dict(
     ),
 )
 
-_selections = ("portfolio", "random", "nearest_source", "most_portable", "top_per_source")
+_selections = ("portfolio", "random", "nearest_source", "most_portable", "top_per_source", "gaussian_copula")
 
 # names of strategy options that set the size of the initial sample or population, used for the default max_evaluations
 _initial_sample_size_options = ("popsize", "pop_size", "num_particles", "pack_size", "num_initial", "B")
@@ -464,7 +470,7 @@ class TransferWarmStart:
         self._random_selected = set()
         self.nearest_source = None
         self._fixed_order = None
-        if self.selection in ("nearest_source", "most_portable", "top_per_source"):
+        if self.selection in ("nearest_source", "most_portable", "top_per_source", "gaussian_copula"):
             self._fixed_order = self._compute_fixed_order()
 
     # ------------------------------------------------------------------------------------------------------------
@@ -546,6 +552,8 @@ class TransferWarmStart:
             portable = np.where((eff > 0).all(axis=0), harmonic, 0.0)
             order = np.argsort(-portable, kind="stable")
             return [int(j) for j in order if portable[j] > 0]
+        if self.selection == "gaussian_copula":
+            return self._sample_gaussian_copula()
         # top_per_source: round-robin over the sources
         order, seen = [], set()
         for rank in range(len(self.candidates)):
@@ -554,6 +562,71 @@ class TransferWarmStart:
                 if j not in seen and self._efficiency[i, j] > 0:
                     seen.add(j)
                     order.append(j)
+        return order
+
+    def _sample_gaussian_copula(self, size: int = 200) -> list:
+        """Distinct candidate indices sampled from a Gaussian copula fitted to the best configurations of the sources.
+
+        Follows the few-shot transfer of Randall et al. (2023): the copula is fitted to the best configurations of
+        the sources (the top ``copula_quantile`` of each), where every tunable parameter has its empirical marginal
+        distribution over its values and the dependence between parameters is the correlation of their normal
+        scores. Samples that are not valid configurations of the search space are discarded.
+        """
+        from scipy.stats import norm
+
+        quantile = self.options["copula_quantile"]
+        if not 0 < quantile <= 1:
+            raise ValueError("transfer_options: copula_quantile must be in (0, 1]")
+        # the best configurations of each source, pooled
+        pooled = []
+        for i in range(self.num_sources):
+            valid = np.flatnonzero(self._efficiency[i] > 0)
+            if len(valid) > 0:
+                best_first = valid[np.argsort(-self._efficiency[i, valid], kind="stable")]
+                pooled.extend(best_first[: max(int(math.ceil(quantile * len(valid))), 1)])
+        if len(pooled) == 0:
+            return []
+        # per parameter: the level (position among the values that occur in the candidates) of every candidate
+        candidates = np.array(self.candidates, dtype=object)
+        num_params = candidates.shape[1]
+        values, levels = [], np.zeros((len(pooled), num_params), dtype=int)
+        cdfs, scores = [], np.zeros((len(pooled), num_params))
+        for d in range(num_params):
+            try:
+                ordered = sorted(set(candidates[:, d]))
+            except TypeError:  # values that can not be compared are ordered by how often they occur, as in the paper
+                counts = {}
+                for value in candidates[pooled, d]:
+                    counts[value] = counts.get(value, 0) + 1
+                ordered = sorted(set(candidates[:, d]), key=lambda v: (-counts.get(v, 0), str(v)))
+            position = {value: level for level, value in enumerate(ordered)}
+            values.append(ordered)
+            levels[:, d] = [position[value] for value in candidates[pooled, d]]
+            cdf = np.cumsum(np.bincount(levels[:, d], minlength=len(ordered))) / len(pooled)
+            cdfs.append(cdf)
+            lower = np.concatenate(([0.0], cdf[:-1]))
+            scores[:, d] = norm.ppf(np.clip((lower[levels[:, d]] + cdf[levels[:, d]]) / 2, 1e-6, 1 - 1e-6))
+        # the dependence: correlation of the normal scores (parameters without variation are independent)
+        correlation = np.eye(num_params)
+        varying = np.flatnonzero(scores.std(axis=0) > 0)
+        if len(varying) > 1 and len(pooled) > 2:
+            correlation[np.ix_(varying, varying)] = np.corrcoef(scores[:, varying], rowvar=False)
+        correlation = np.nan_to_num(correlation, nan=0.0) + 1e-9 * np.eye(num_params)
+        np.fill_diagonal(correlation, 1.0 + 1e-9)
+
+        order, seen = [], set()
+        for _ in range(50):
+            samples = np.random.multivariate_normal(np.zeros(num_params), correlation, size=4 * size)
+            uniform = norm.cdf(samples)
+            for row in uniform:
+                sampled = [int(np.searchsorted(cdfs[d], row[d])) for d in range(num_params)]
+                config = [values[d][min(level, len(values[d]) - 1)] for d, level in enumerate(sampled)]
+                j = self._index.get(config_key(config))
+                if j is not None and j not in seen:
+                    seen.add(j)
+                    order.append(j)
+                    if len(order) >= size:
+                        return order
         return order
 
     def _next_fixed(self):
