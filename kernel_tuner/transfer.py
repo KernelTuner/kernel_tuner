@@ -71,6 +71,11 @@ default_transfer_options = dict(
         "remaining configurations instead of ending the portfolio phase",
         False,
     ),
+    reweight_sources=(
+        "if False, the sources keep their prior weights when selecting configurations; the ranking losses are then "
+        "only used to decide when to end the portfolio phase (through the weight of the null source)",
+        True,
+    ),
     reference_interval=(
         "every this many evaluations of the portfolio phase, a random configuration is evaluated instead of one that "
         "is selected from the sources (2: every second evaluation). These random references show whether the "
@@ -659,7 +664,8 @@ class TransferWarmStart:
     def gains(self) -> np.ndarray:
         """The gain of each candidate: the weighted improvement over the evaluated configurations on the sources."""
         improvement = np.clip(self._efficiency - self._reference[:, None], 0.0, None)
-        gains = self.weights[1:] @ improvement
+        weights = self.weights[1:] if self.options["reweight_sources"] else self._priors[1:]
+        gains = weights @ improvement
         gains[self._selected] = 0.0
         return gains
 
