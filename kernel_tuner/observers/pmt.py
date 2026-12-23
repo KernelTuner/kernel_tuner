@@ -60,7 +60,7 @@ class PMTObserver(BenchmarkObserver):
             # User specifices a string (single platform) as observable
             observable = {observable: None}
 
-        supported = ["powersensor2", "powersensor3", "nvidia", "likwid", "rapl", "rocm", "xilinx"]
+        supported = ["powersensor2", "powersensor3", "nvidia", "likwid", "rapl", "rocm", "amdsmi", "xilinx"]
         for obs in observable.keys():
             if not obs in supported:
                 raise ValueError(f"Observable {obs} not in supported: {supported}")
