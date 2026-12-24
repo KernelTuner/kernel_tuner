@@ -86,6 +86,24 @@ default_transfer_options = dict(
         "source has a fixed ranking loss of 1/2",
         2,
     ),
+    reference_schedule=(
+        "when the references are evaluated. 'interval': every reference_interval evaluations. 'adaptive': the first "
+        "reference is evaluated at reference_first; after that, the share of the evaluations that goes to references "
+        "is the weight of the null source, so that references become rare when the selected configurations beat "
+        "them and frequent when they do not (a reference is due whenever the accumulated weight of the null source "
+        "passes the next whole number)",
+        "interval",
+    ),
+    reference_minimum=(
+        "with the adaptive schedule, the number of references that are evaluated at the fixed interval before the "
+        "weight of the null source takes over the schedule",
+        1,
+    ),
+    reference_median_first=(
+        "if True, the first reference is not a random configuration but the configuration that is closest to the "
+        "median on all sources at once, which is a less noisy yardstick than a single random configuration",
+        False,
+    ),
     reference_first=(
         "the evaluation of the portfolio phase at which the first random reference is evaluated, counted from 1. "
         "If None, equal to reference_interval",
@@ -459,6 +477,11 @@ class TransferWarmStart:
         if first is not None and (isinstance(first, bool) or int(first) != first or first < 2):
             raise ValueError("transfer_options: reference_first must be a whole number of at least 2, or None")
         self._reference_first = int(first) if first is not None else self._reference_interval
+        if self.options["reference_schedule"] not in ("interval", "adaptive"):
+            raise ValueError("transfer_options: reference_schedule must be 'interval' or 'adaptive'")
+        self._reference_adaptive = self.options["reference_schedule"] == "adaptive" and self._reference_interval > 0
+        self._reference_credit = 0.0  # accumulated weight of the null source since the last reference
+        self._num_references = 0
         self._history = []  # (cost on the target, is a random reference) of every evaluation, in order
         self._pending_reference = None
         self._null_loss_sum = 0.0
@@ -650,8 +673,41 @@ class TransferWarmStart:
         self.stop_reason = "exhausted"
         return None
 
+    def _median_reference(self):
+        """The configuration closest to the median on all sources at once, or None if no configuration is valid on all.
+
+        Per source, the valid configurations are ranked and the rank is scaled to [0, 1]; the configuration with the
+        smallest largest distance to 1/2 over the sources is returned.
+        """
+        valid = np.flatnonzero((self._efficiency > 0).all(axis=0))
+        if len(valid) == 0:
+            return None
+        distance = np.zeros(len(valid))
+        for i in range(self.num_sources):
+            ranks = np.argsort(np.argsort(self._efficiency[i, valid], kind="stable"), kind="stable")
+            distance = np.maximum(distance, np.abs(ranks / max(len(valid) - 1, 1) - 0.5))
+        distance[self._selected[valid]] = np.inf
+        return self.candidates[int(valid[int(np.argmin(distance))])]
+
+    def _reference_due(self) -> bool:
+        """Whether the next evaluation of the portfolio phase is a reference."""
+        if not self._reference_interval:
+            return False
+        position = len(self._history) + 1 - self._reference_first
+        if not self._reference_adaptive:
+            return position >= 0 and position % self._reference_interval == 0
+        if position < 0:
+            return False
+        if self._num_references < self.options["reference_minimum"]:
+            return position >= self._num_references * self._reference_interval
+        return self._reference_credit >= 1.0
+
     def _next_reference(self):
-        """A random configuration that has not been evaluated yet, or None if there is none."""
+        """A reference configuration that has not been evaluated yet, or None if there is none."""
+        if self._num_references == 0 and self.options["reference_median_first"]:
+            config = self._median_reference()
+            if config is not None and config not in self._random_selected:
+                return config
         size = self._searchspace.size
         attempts = 0
         while len(self._random_selected) < size and attempts < 1000:
@@ -684,15 +740,21 @@ class TransferWarmStart:
         if self.selection != "portfolio":
             return self._next_fixed()
         self._pending_reference = None
-        position = len(self._history) + 1 - self._reference_first
-        if self._reference_interval and position >= 0 and position % self._reference_interval == 0:
+        stop = self.options["adaptive"] and self.null_weight > self.options["theta"]
+        if self._reference_adaptive and stop:
+            self.stop_reason = "null_source"
+            return None
+        if self._reference_due():
             reference = self._next_reference()
             if reference is not None:
                 self._pending_reference = reference
+                self._num_references += 1
+                self._reference_credit = max(self._reference_credit - 1.0, 0.0)
                 return reference
-        if self.options["adaptive"] and self.null_weight > self.options["theta"]:
+        if stop:
             self.stop_reason = "null_source"
             return None
+        self._reference_credit += self.null_weight
         gains = self.gains()
         best = int(np.argmax(gains))
         if gains[best] <= 1e-12:

@@ -441,6 +441,52 @@ def test_random_references():
             TransferWarmStart(sources, searchspace, "time", options=dict(reference_interval=3, reference_first=invalid))
 
 
+def test_adaptive_reference_schedule():
+    searchspace = make_searchspace()
+    sources = [make_source(searchspace, lambda x, y: x + 0.1 * y), make_source(searchspace, lambda x, y: x + 0.2 * y)]
+    options = dict(reference_schedule="adaptive", reference_median_first=True, theta=0.99, restart=True)
+
+    # the first reference is the configuration closest to the median on all sources, not a random one
+    transfer = TransferWarmStart(sources, searchspace, "time", options=options)
+    median = transfer._median_reference()
+    for values in sources:
+        ordered = sorted(values.values())
+        position = ordered.index(values[config_key(median)]) / (len(ordered) - 1)
+        assert abs(position - 0.5) <= 0.1
+
+    # related target: the selected configurations beat the reference, after which references are rare
+    target = make_source(searchspace, lambda x, y: x + 0.1 * y)
+    evaluated = run_phase(transfer, target, max_evaluations=10)
+    kinds = [is_reference for _, is_reference in transfer._history]
+    assert evaluated[1] == median and kinds[:2] == [False, True]
+    assert sum(kinds) < 5  # fewer than with a reference every second evaluation
+    assert transfer.null_weight < 1 / 3
+
+    # with reference_median_first off, the first reference is a random configuration
+    seen = set()
+    for _ in range(10):
+        transfer = TransferWarmStart(sources, searchspace, "time", options=dict(options, reference_median_first=False))
+        transfer.update(transfer.next(), 1.0)
+        seen.add(transfer.next())
+    assert len(seen) > 1
+
+    # target on which what the sources consider best is worst: the phase ends right after the first comparison
+    options = dict(reference_schedule="adaptive", reference_median_first=True, tolerance=0.0)
+    transfer = TransferWarmStart(sources, searchspace, "time", options=options)
+    evaluated = run_phase(transfer, make_source(searchspace, lambda x, y: 100 - x - 0.1 * y))
+    assert transfer.stop_reason == "null_source"
+    assert len(evaluated) == 2
+
+    # the weights of the sources can be kept fixed when selecting
+    fixed = TransferWarmStart(sources, searchspace, "time", options=dict(reweight_sources=False, restart=True))
+    run_phase(fixed, target, max_evaluations=4)
+    assert not np.allclose(fixed.weights[1:], fixed._priors[1:] / fixed._priors.sum())
+    assert np.allclose(fixed.gains()[~fixed._selected] >= 0, True)
+
+    with pytest.raises(ValueError, match="reference_schedule"):
+        TransferWarmStart(sources, searchspace, "time", options=dict(reference_schedule="sometimes"))
+
+
 def test_random_references_when_tuning(vector_add):
     results, env = tune(
         vector_add,
