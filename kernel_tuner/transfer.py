@@ -31,6 +31,16 @@ collection of cache files of the same kernel, where each in turn is the target (
 .. code-block:: python
 
     strategy_options=dict(transfer_sources=["{cache_dir}/A100.json", "{cache_dir}/A4000.json"])
+
+A source can also be an earlier session in which another objective was optimized, such as the execution time where the
+current session minimizes the energy consumption. Such a source is given with its objective:
+
+.. code-block:: python
+
+    strategy_options=dict(transfer_sources=["cache_A100.json", dict(source="cache_A100.json", objective="time")])
+
+The objective of a source is used in the same direction as that of the target (minimized or maximized). As only the
+ranking of the configurations of a source is used, the objectives do not need to have the same unit or scale.
 """
 
 import glob
@@ -260,6 +270,21 @@ def load_source(source, param_names: list, objective: str) -> dict:
     return values
 
 
+def _split_source(source):
+    """Split a source into the source itself and its objective, which is None if it is that of the target.
+
+    A source with an objective of its own is given as ``{"source": <source>, "objective": <name>}``: the results of an
+    earlier session on the same search space in which another objective was optimized, for example the execution time
+    where the target is the energy consumption.
+    """
+    if isinstance(source, dict) and "source" in source and "cache" not in source:
+        unknown = set(source) - {"source", "objective"}
+        if unknown:
+            raise ValueError(f"Unknown keys in transfer source: {sorted(unknown)}")
+        return source["source"], source.get("objective")
+    return source, None
+
+
 def _cache_identity(path) -> str:
     """A cache file and its compressed version are the same tuning session."""
     path = str(Path(path).resolve())
@@ -282,12 +307,15 @@ def _same_session(path, own_identity: str) -> bool:
     return Path(identity).name.startswith(own.name + ".") and own.parent in Path(identity).parents
 
 
-def resolve_sources(sources, cachefile=None) -> list:
+def resolve_sources(sources, cachefile=None, objective=None) -> list:
     """Resolve the transfer sources to a list: expands placeholders and wildcards, and leaves out the current session.
 
     :param sources: a source or list of sources, see ``load_source``. Paths may contain wildcards and ``{cache_dir}``.
-        The cache file of the current session and files derived from it (see ``_same_session``) are left out.
+        The cache file of the current session and files derived from it (see ``_same_session``) are left out. A source
+        can be given with an objective of its own, as ``{"source": <source>, "objective": <name>}``. Such a source is
+        only left out as the current session if its objective is that of the target.
     :param cachefile: the path to the cache file of the current session, if any.
+    :param objective: the name of the objective of the target, if known.
 
     :returns: the list of sources, where paths are strings.
     :rtype: list
@@ -296,9 +324,12 @@ def resolve_sources(sources, cachefile=None) -> list:
         sources = [sources]  # a single source
     own_identity = _cache_identity(cachefile) if cachefile else None
     resolved = []
-    for source in sources:
+    for given in sources:
+        source, source_objective = _split_source(given)
+        if source_objective is not None and source_objective == objective:
+            source_objective = None  # the objective of the target: an ordinary source
         if not isinstance(source, (str, Path)):
-            resolved.append(source)
+            resolved.append(source if source_objective is None else dict(source=source, objective=source_objective))
             continue
         path = str(source)
         if "{cache_dir}" in path:
@@ -307,11 +338,16 @@ def resolve_sources(sources, cachefile=None) -> list:
             path = path.replace("{cache_dir}", str(Path(cachefile).resolve().parent))
         paths = sorted(glob.glob(path)) if glob.has_magic(path) else [path]
         for path in paths:
-            if own_identity is not None and _same_session(path, own_identity):
+            if source_objective is not None:
+                # another objective than that of the target, so also a valid source if it is of the current session
+                entry = dict(source=path, objective=source_objective)
+            elif own_identity is not None and _same_session(path, own_identity):
                 logging.info("transfer source %s is (derived from) the cache file of this session, left out", path)
                 continue
-            if path not in resolved:
-                resolved.append(path)
+            else:
+                entry = path
+            if entry not in resolved:
+                resolved.append(entry)
     return resolved
 
 
@@ -372,10 +408,12 @@ class TransferWarmStart:
         self.objective = objective
         self.higher_is_better = bool(higher_is_better)
 
-        sources = resolve_sources(sources)
-        self.source_names = [
-            Path(str(s)).name if isinstance(s, (str, Path)) else f"source_{i}" for i, s in enumerate(sources)
-        ]
+        sources = resolve_sources(sources, objective=objective)
+        self.source_names = []
+        for i, given in enumerate(sources):
+            source, source_objective = _split_source(given)
+            name = Path(str(source)).name if isinstance(source, (str, Path)) else f"source_{i}"
+            self.source_names.append(name if source_objective is None else f"{name}:{source_objective}")
         if len(sources) == 0:
             raise ValueError("At least one transfer source is required")
         priors_option = self.options["priors"]
@@ -402,7 +440,10 @@ class TransferWarmStart:
 
         # load the sources and restrict them to the configurations of the target search space
         param_names = list(searchspace.tune_params.keys())
-        archives = [load_source(source, param_names, objective) for source in sources]
+        archives = []
+        for given in sources:
+            source, source_objective = _split_source(given)
+            archives.append(load_source(source, param_names, source_objective or objective))
         for option in ("truncate_sources", "subsample_sources"):
             size = self.options[option]
             if size is not None and (isinstance(size, bool) or int(size) != size or size < 1):
@@ -881,7 +922,7 @@ def run_transfer_warm_start(searchspace: Searchspace, runner, tuning_options, st
         cachefile = tuning_options.cachefile
     except (KeyError, AttributeError):
         cachefile = None
-    sources = resolve_sources(strategy_options["transfer_sources"], cachefile)
+    sources = resolve_sources(strategy_options["transfer_sources"], cachefile, objective)
     if len(sources) == 0:
         warn("No transfer sources other than the current session itself, continuing without transfer warm start")
         return [], dict(sources=[], num_evaluations=0, stop_reason="no_sources", steps=[])

@@ -997,3 +997,47 @@ def test_invalid_use(vector_add):
             objective=["time", "benchmark_time"],
             objective_higher_is_better=[False, False],
         )
+
+
+def test_source_with_other_objective(tmp_path):
+    from kernel_tuner.transfer import resolve_sources
+
+    searchspace = make_searchspace()
+    # time and energy disagree: the fastest configuration has x = 6, the most efficient x = 1
+    entries = {}
+    for x, y in searchspace.list:
+        entries[config_key((x, y))] = dict(x=x, y=y, time=10.0 - x + 0.1 * y, energy=float(x) + 0.1 * y)
+    cachefile = tmp_path / "A100.json"
+    cachefile.write_text(json.dumps(dict(tune_params_keys=["x", "y"], cache=entries)))
+    other = tmp_path / "A4000.json"
+    other.write_text(json.dumps(dict(tune_params_keys=["x", "y"], cache=entries)))
+
+    # the current session is left out for its own objective, but not as a source with another objective
+    with_objective = dict(source="{cache_dir}/A100.json", objective="time")
+    resolved = resolve_sources(["{cache_dir}/*.json", with_objective], cachefile, "energy")
+    assert resolved == [str(other), dict(source=str(cachefile), objective="time")]
+    # a source that is given with the objective of the target is an ordinary source
+    same = dict(source=str(cachefile), objective="energy")
+    assert resolve_sources([same, str(other)], cachefile, "energy") == [str(other)]
+    with pytest.raises(ValueError):
+        resolve_sources([dict(source=str(other), objective="time", weight=2)], cachefile, "energy")
+
+    options = dict(adaptive=False, reference_interval=None)
+    transfer = TransferWarmStart([str(other)], searchspace, "energy", options=options)
+    assert transfer.next() == (1, 1)
+    transfer = TransferWarmStart([dict(source=str(other), objective="time")], searchspace, "energy", options=options)
+    assert transfer.source_names == ["A4000.json:time"]
+    assert transfer.next() == (6, 1)
+    # both: the first configurations are the best of each
+    transfer = TransferWarmStart(resolved, searchspace, "energy", options=options)
+    assert transfer.source_names == ["A4000.json", "A100.json:time"]
+    first = set()
+    for _ in range(2):
+        config = transfer.next()
+        first.add(config)
+        transfer.update(config, entries[config_key(config)]["energy"])
+    assert first == {(1, 1), (6, 1)}
+    # sources given as results or dictionaries
+    results = list(entries.values())
+    transfer = TransferWarmStart([dict(source=results, objective="time")], searchspace, "energy", options=options)
+    assert transfer.next() == (6, 1)
